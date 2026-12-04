@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Set up Git on an Ubuntu VPS using your existing GitHub account.
 # Run in an SSH terminal as the Linux user who will run Git:
-#     ./ubuntu/vp_setup_git.sh
+#     ./ubuntu/vps_setup_git.sh
 # Optionally supply a selected private repo for a read test before saving:
-#     ./ubuntu/vp_setup_git.sh OWNER/REPO
+#     ./ubuntu/vps_setup_git.sh OWNER/REPO
 #
 # On GitHub, create a fine-grained personal access token. Select the owner,
 # choose "Only select repositories", pick your repos, and give Contents
