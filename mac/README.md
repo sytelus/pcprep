@@ -18,8 +18,13 @@ set of macOS defaults without taking over the whole machine.
   sudo session alive for the rest of the run. By default it also sets the
   system-wide sudo credential timeout to 30 minutes through
   `/etc/sudoers.d/pcprep-timestamp-timeout`.
-- Each run writes a full log to `~/Library/Logs/pcprep/prepare_new_box.<timestamp>.log`
+- Each run writes a full log to `~/Library/Logs/pcprep/prepare_new_box.<timestamp>.<pid>.log`
   and refreshes `~/Library/Logs/pcprep/prepare_new_box.latest.log`.
+- The log lists planned work, completed stages, and the stage where a failure
+  occurred. Fix the reported error and rerun the same command. If a shell
+  profile has mismatched pcprep markers, the error names the file to repair.
+- Tailscale uses a system boot service. The bootstrap needs sudo to register
+  it. On a new Mac, use `tailscale status` to check whether sign-in is needed.
 
 ## Main Commands
 
@@ -53,6 +58,11 @@ Local-only rerun:
 NO_NET=1 bash mac/prepare_new_box.sh
 ```
 
+Offline runs verify local configuration and can register an existing Tailscale
+installation. Rerun with `NO_NET=0` once connected for package updates and
+full verification. To repeat only the local checks, use
+`bash mac/verify_setup.sh --local`.
+
 Refresh only the managed `main` Python environment:
 
 ```bash
@@ -73,6 +83,8 @@ bash mac/verify_setup.sh
 - Shared dotfiles and helper scripts via [apply_dotfiles.sh](apply_dotfiles.sh)
 - Managed `main` Python environment based on Homebrew Python 3.12 via [setup_python_ai.sh](setup_python_ai.sh)
 - Conservative macOS defaults via [apply_defaults.sh](apply_defaults.sh)
+- Finder searches the current folder. Hidden files are visible in Finder and
+  native Open and Save dialogs.
 - Final validation via [verify_setup.sh](verify_setup.sh)
 
 Normal runs end with:
@@ -118,7 +130,7 @@ Optional developer extras, all default `1`:
 |---|---|
 | `INSTALL_EXTRA_CLIS` | Install the mac-compatible dormant subset of `ubuntu/extra_install.sh` |
 | `INSTALL_OLLAMA` | Install the Ollama formula only, not the GUI cask |
-| `INSTALL_TAILSCALE` | Install the Tailscale formula only, not the GUI cask |
+| `INSTALL_TAILSCALE` | Install or upgrade the Homebrew formula and register the daemon at system boot. Reruns reuse a current package and a healthy registered service. `SKIP_BREW_UPDATE=1` uses existing metadata. |
 | `INSTALL_RUST` | Install Rust through `rustup-init` |
 | `INSTALL_GO` | Install Go through Homebrew |
 | `INSTALL_DEV_FONTS` | Install JetBrains Mono, MesloLGS Nerd Font, and Fira Code |

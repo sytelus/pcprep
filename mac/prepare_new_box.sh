@@ -26,26 +26,64 @@ start_run_logging() {
 
   log_dir="${PCPREP_LOG_DIR:-$HOME/Library/Logs/pcprep}"
   log_timestamp="$(date '+%Y%m%d-%H%M%S')"
-  PCPREP_LOG_FILE="${PCPREP_LOG_FILE:-$log_dir/prepare_new_box.${log_timestamp}.log}"
+  PCPREP_LOG_FILE="${PCPREP_LOG_FILE:-$log_dir/prepare_new_box.${log_timestamp}.$$.log}"
   ensure_dir "$(dirname "$PCPREP_LOG_FILE")"
   latest_link="$(dirname "$PCPREP_LOG_FILE")/prepare_new_box.latest.log"
 
+  : >> "$PCPREP_LOG_FILE"
   exec > >(/usr/bin/tee -a "$PCPREP_LOG_FILE") 2>&1
-  ln -sfn "$(basename "$PCPREP_LOG_FILE")" "$latest_link" 2>/dev/null || true
 
   export PCPREP_LOG_FILE
   PCPREP_LOGGING_INITIALIZED=1
   export PCPREP_LOGGING_INITIALIZED
 
   log "Run log: $PCPREP_LOG_FILE"
-  log "Latest-log symlink: $latest_link"
+  if ln -sfn "$(basename "$PCPREP_LOG_FILE")" "$latest_link"; then
+    log "Latest log is available at $latest_link."
+  else
+    warn "Could not update $latest_link. Use $PCPREP_LOG_FILE for this run."
+  fi
 }
 
-# Install the ERR trap *after* sourcing common.sh so on_err is always defined
-# at the moment the trap fires (including when the source itself errors out).
-start_run_logging
-trap 'on_err "${BASH_COMMAND}" "${LINENO}" "$?"' ERR
-trap 'stop_sudo_keepalive' EXIT
+ACTIVE_STAGE=""
+COMPLETED_STAGES=""
+INTERACTIVE_INPUT=0
+
+begin_stage() {
+  ACTIVE_STAGE="$1"
+  log "Starting $ACTIVE_STAGE."
+}
+
+finish_stage() {
+  log "Completed $ACTIVE_STAGE."
+  COMPLETED_STAGES="${COMPLETED_STAGES:+$COMPLETED_STAGES, }$ACTIVE_STAGE"
+  ACTIVE_STAGE=""
+}
+
+# Print requested components before the first setup change.
+print_selection() {
+  local category="$1" enabled="" skipped=""
+  shift
+  while [ "$#" -gt 0 ]; do
+    if bool_is_true "$1"; then
+      enabled="${enabled:+$enabled, }$2"
+    else
+      skipped="${skipped:+$skipped, }$2"
+    fi
+    shift 2
+  done
+  log "$category requested: ${enabled:-none}."
+  if [ -n "$skipped" ]; then log "$category skipped in this run: $skipped."; fi
+}
+
+finish_run() {
+  local status="$1"
+  stop_sudo_keepalive
+  if [ "$status" -ne 0 ]; then
+    printf '%s[ERROR] Bootstrap stopped during %s (exit %s).\n' "$PCPREP_PREFIX" "${ACTIVE_STAGE:-startup}" "$status" >&2
+  fi
+  log "Completed stages: ${COMPLETED_STAGES:-none}."
+}
 
 NO_NET="${NO_NET:-0}"
 SKIP_BREW_UPDATE="${SKIP_BREW_UPDATE:-0}"
@@ -99,10 +137,11 @@ user_email="${user_email:-}"
 
 # NEXT_STEPS is already initialized by common.sh; we only declare HAVE_SUDO here.
 HAVE_SUDO=0
+TAILSCALE_BOOT_CONFIGURED=0
 
 ensure_existing_ssh_setup() {
   if [ ! -d "$HOME/.ssh" ]; then
-    die "~/.ssh was not found. Create $HOME/.ssh with your SSH keys and config first, then re-run this script."
+    die "Create $HOME/.ssh with your SSH keys and config, then rerun this script."
   fi
 }
 
@@ -133,7 +172,7 @@ collect_preflight_inputs() {
 
   if [ -n "$existing_name" ]; then
     user_name="$existing_name"
-  elif is_interactive && [ -z "$user_name" ]; then
+  elif [ "$INTERACTIVE_INPUT" -eq 1 ] && [ -z "$user_name" ]; then
     printf 'Git user.name (leave blank to skip): '
     read -r entered
     if [ -n "$entered" ]; then
@@ -143,7 +182,7 @@ collect_preflight_inputs() {
 
   if [ -n "$existing_email" ]; then
     user_email="$existing_email"
-  elif is_interactive && [ -z "$user_email" ]; then
+  elif [ "$INTERACTIVE_INPUT" -eq 1 ] && [ -z "$user_email" ]; then
     printf 'Git user.email (leave blank to skip): '
     read -r entered
     if [ -n "$entered" ]; then
@@ -156,7 +195,7 @@ persist_preflight_git_identity() {
   # Persist any just-entered Git identity immediately instead of waiting until
   # the later configure_git pass. That way a brew failure or other mid-run
   # error does not force the user to re-enter the same values on the rerun.
-  if ! command_exists git; then
+  if ! git_is_available; then
     if [ -n "$user_name" ] || [ -n "$user_email" ]; then
       warn "Git is not available yet. Deferring Git identity writes until the later Git configuration step."
     fi
@@ -178,7 +217,7 @@ ensure_xcode_clt() {
   fi
 
   log "Requesting Xcode Command Line Tools installation from Apple."
-  xcode-select --install >/dev/null 2>&1 || true
+  xcode-select --install || die "Could not request Command Line Tools. Check the Apple installer message above, then rerun."
   die "Finish the Xcode Command Line Tools install in the macOS dialog, then re-run this script."
 }
 
@@ -192,6 +231,7 @@ ensure_homebrew() {
   local shellenv_block
   local shellenv_source_line
   local main_venv_dir
+  local brew_installer brew_environment
 
   preferred_prefix="$(brew_prefix_guess)"
   brew_bin="$preferred_prefix/bin/brew"
@@ -208,7 +248,8 @@ ensure_homebrew() {
     fi
 
     log "Installing Homebrew from the official installer."
-    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    brew_installer="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+    NONINTERACTIVE=1 /bin/bash -c "$brew_installer"
   fi
 
   if [ ! -x "$brew_bin" ]; then
@@ -217,7 +258,8 @@ ensure_homebrew() {
 
   # Evaluate brew shellenv in the current shell so subsequent commands use the
   # correct Homebrew prefix immediately, even before a new terminal is opened.
-  eval "$("$brew_bin" shellenv)"
+  brew_environment="$("$brew_bin" shellenv)"
+  eval "$brew_environment"
 
   brew_shellenv_file="$HOME/.config/pcprep/macos-shellenv.sh"
   shellenv_block="# Managed by pcprep. Source Homebrew and the user-local bin directory.
@@ -232,7 +274,7 @@ export AI_VENV_DIR=\"$main_venv_dir\"
 export AUTO_ACTIVATE_MAIN=\"${AUTO_ACTIVATE_MAIN:-1}\"
 
 if [ -x \"$brew_bin\" ]; then
-  eval \"\$($brew_bin shellenv)\"
+  eval \"\$(\"$brew_bin\" shellenv)\"
 fi
 
 export PATH=\"\$HOME/.local/bin:\$PATH\"
@@ -302,8 +344,8 @@ if [ -f \"$MINICONDA_DIR/etc/profile.d/conda.sh\" ]; then
 
   condaoff() {
     if command -v conda >/dev/null 2>&1; then
-      while [ \"${CONDA_SHLVL:-0}\" -gt 0 ]; do
-        conda deactivate >/dev/null 2>&1 || break
+      while [ \"\${CONDA_SHLVL:-0}\" -gt 0 ]; do
+        conda deactivate || return 1
       done
     fi
   }
@@ -317,18 +359,20 @@ fi"
   # Keep the shellenv sourcing itself managed and reversible too.  We also
   # remove the older unmanaged one-line injection if it exists from a previous
   # pcprep run so reruns converge on fenced blocks.
+  # Expand HOME in the user's future shell.
+  # shellcheck disable=SC2016
   shellenv_source_line='[ -f "$HOME/.config/pcprep/macos-shellenv.sh" ] && source "$HOME/.config/pcprep/macos-shellenv.sh"'
-  remove_exact_line_from_file "$HOME/.zprofile" "$shellenv_source_line"
-  remove_exact_line_from_file "$HOME/.bash_profile" "$shellenv_source_line"
   upsert_managed_block \
     "$HOME/.zprofile" \
     "# >>> pcprep macos zprofile shellenv >>>" \
     "# <<< pcprep macos zprofile shellenv <<<" \
+    "$shellenv_source_line" \
     "$shellenv_source_line"
   upsert_managed_block \
     "$HOME/.bash_profile" \
     "# >>> pcprep macos bash_profile shellenv >>>" \
     "# <<< pcprep macos bash_profile shellenv <<<" \
+    "$shellenv_source_line" \
     "$shellenv_source_line"
   ensure_dir "$HOME/.local/bin"
   export PATH="$HOME/.local/bin:$PATH"
@@ -342,10 +386,16 @@ install_brew_bundle_file() {
     die "Missing bundle file: $bundle_file"
   fi
 
-  log "Installing $label from $(basename "$bundle_file")."
+  log "Checking $label against $(basename "$bundle_file")."
+  if brew bundle check --file="$bundle_file" --no-upgrade; then
+    log "$label are already installed."
+    return 0
+  fi
+  log "Installing missing $label."
   # --no-upgrade keeps reruns idempotent by leaving already-installed formulas alone.
   # (The older --no-lock flag was removed in Homebrew 4.2+ and would now error out.)
   brew bundle --file="$bundle_file" --no-upgrade
+  log "Installed $label."
 }
 
 install_core_gui_apps() {
@@ -426,6 +476,7 @@ brew_install_if_missing() {
   else
     brew install "$name"
   fi
+  log "Installed $label."
 }
 
 brew_install_cask_app_if_missing() {
@@ -452,6 +503,7 @@ brew_install_cask_app_if_missing() {
       app_dir="$(dirname "$app_path")"
       log "$label already exists at $app_path. Adopting it into Homebrew Cask management."
       if brew install --cask --adopt --appdir="$app_dir" "$name"; then
+        log "Homebrew now manages $label."
         return 0
       fi
       warn "Homebrew could not adopt the existing $label app bundle at $app_path. Leaving the existing app in place and continuing."
@@ -461,6 +513,7 @@ brew_install_cask_app_if_missing() {
 
   log "Installing $label."
   brew install --cask "$name"
+  log "Installed $label."
 }
 
 maybe_install_extra_clis() {
@@ -577,12 +630,13 @@ maybe_install_miniconda() {
     fi
 
     installer_url="$(miniconda_installer_url)"
-    installer_path="$(mktemp "${TMPDIR:-/tmp}/miniconda-installer.XXXXXX.sh")"
-
     log "Installing Miniconda at $MINICONDA_DIR without shell init or PATH takeover."
-    curl -fsSL "$installer_url" -o "$installer_path"
-    bash "$installer_path" -b -u -p "$MINICONDA_DIR"
-    rm -f "$installer_path"
+    (
+      installer_path="$(mktemp "${TMPDIR:-/tmp}/miniconda-installer.XXXXXX")"
+      trap 'rm -f "$installer_path"' EXIT
+      curl -fsSL "$installer_url" -o "$installer_path"
+      bash "$installer_path" -b -u -p "$MINICONDA_DIR"
+    )
   fi
 
   # Keep base dormant unless the user explicitly opts in for a given shell.
@@ -608,18 +662,84 @@ maybe_install_ollama() {
   append_next_step "Ollama is installed as a CLI with no auto-start daemon. Run 'ollama serve' in a terminal only when you actually need local-model inference. Avoid 'brew services start ollama' unless you want the server running at every login — the persistent process is a real battery cost on light-use days."
 }
 
+enable_tailscale_at_boot() {
+  local upgraded="$1"
+  local brew_bin state attempt
+  [ "$HAVE_SUDO" -eq 1 ] || die "Enabling Tailscale at boot requires administrator access. Rerun from your regular account with sudo available."
+  brew_bin="$(command -v brew)"
+  state="$(tailscale_service_state "$brew_bin")"
+  case "$state" in
+    ready)
+      if [ "$upgraded" -eq 0 ]; then
+        log "Tailscale is already running and registered for system startup."
+        return 0
+      fi
+      log "Restarting the system Tailscale service to use the upgraded daemon."
+      run_sudo "$brew_bin" services restart tailscale
+      ;;
+    loaded)
+      # 'brew services start' can return early for a transiently loaded job.
+      log "Restarting Tailscale to register a healthy system boot service."
+      run_sudo "$brew_bin" services restart tailscale
+      ;;
+    stopped)
+      log "Starting Tailscale now and registering it to start at system boot."
+      run_sudo "$brew_bin" services start tailscale
+      ;;
+    *) die "Unexpected Homebrew service state for Tailscale: $state" ;;
+  esac
+  for attempt in 1 2 3 4 5; do
+    state="$(tailscale_service_state "$brew_bin")"
+    if [ "$state" = ready ]; then
+      log "Verified that Tailscale is running and registered for system startup."
+      return 0
+    fi
+    if [ "$attempt" -lt 5 ]; then sleep 1; fi
+  done
+  die "Tailscale did not reach the running, boot-registered state. Check 'sudo brew services info tailscale' and rerun."
+}
+
 maybe_install_tailscale() {
-  # Install Tailscale's FORMULA (CLI + tailscaled binary), NOT the cask.  The
-  # cask installs a System Extension and a background network daemon that
-  # auto-starts after the user approves it once; the formula leaves daemon
-  # lifecycle management in the user's hands so the ~0.1-0.5W idle cost is
-  # only paid when VPN access is actually in use.
+  local upgraded=0 outdated
   if ! bool_is_true "$INSTALL_TAILSCALE"; then
-    warn "INSTALL_TAILSCALE=0 set. Skipping Tailscale."
+    log "Skipping Tailscale package and service setup (INSTALL_TAILSCALE=0)."
     return 0
   fi
-  brew_install_if_missing formula tailscale "Tailscale CLI"
-  append_next_step "Tailscale is installed as a CLI with no auto-start daemon. Start it manually with 'sudo brew services start tailscale' when you need mesh-VPN access, and 'sudo brew services stop tailscale' afterwards to preserve battery."
+  if bool_is_true "$NO_NET"; then
+    # A prior install may be available even in a shell without brew on PATH.
+    local PATH="$PATH"
+    PATH="$PATH:$(brew_prefix_guess)/bin"
+    if ! command_exists brew || ! brew list --formula --versions tailscale >/dev/null; then
+      warn "Tailscale installation and boot registration are deferred until an online run."
+      return 0
+    fi
+    if ! command_exists jq; then
+      warn "Tailscale boot registration is deferred until the core tool jq is available."
+      return 0
+    fi
+    log "Using the installed Tailscale formula offline. Version updates are deferred."
+  elif brew list --formula --versions tailscale >/dev/null; then
+    if outdated="$(brew outdated --formula --quiet tailscale)"; then
+      log "Tailscale CLI is already current. Skipping package installation and upgrade."
+    elif [ "$outdated" = tailscale ]; then
+      log "Upgrading the Tailscale CLI from Homebrew."
+      brew upgrade --formula tailscale
+      upgraded=1
+    else
+      die "Could not determine whether Homebrew has a newer Tailscale formula."
+    fi
+  else
+    log "Installing the Tailscale CLI from Homebrew."
+    brew install --formula tailscale
+  fi
+
+  if ! bool_is_true "$NO_NET"; then
+    brew outdated --formula --verbose tailscale || die "Homebrew could not verify that the Tailscale CLI is up to date."
+  fi
+  brew list --formula --versions tailscale
+  enable_tailscale_at_boot "$upgraded"
+  TAILSCALE_BOOT_CONFIGURED=1
+  append_next_step "On a new Mac, run 'tailscale status' and use 'sudo tailscale up' if sign-in is needed."
 }
 
 maybe_install_rust() {
@@ -804,7 +924,7 @@ _ensure_git_identity_key() {
   local preloaded="$3"
   local existing
 
-  existing="$(git config --global --get "$key" || true)"
+  existing="$(git_global_config_get "$key")"
   if [ -n "$existing" ]; then
     return 0
   fi
@@ -820,7 +940,7 @@ configure_git() {
   # All writes target the global scope; repo-local configs remain untouched.
   local gitignore_file
 
-  if ! command_exists git; then
+  if ! git_is_available; then
     warn "Git is not available yet. Skipping Git configuration."
     return 0
   fi
@@ -948,7 +1068,7 @@ maybe_configure_sudo_timestamp_timeout() {
 
   desired_line="Defaults timestamp_timeout=$SUDO_TIMESTAMP_TIMEOUT_MINUTES"
 
-  if [ -f "$target_file" ] && grep -Fqx "$desired_line" "$target_file"; then
+  if run_sudo test -f "$target_file" && run_sudo grep -Fqx "$desired_line" "$target_file"; then
     log "Global sudo credential timeout is already set to $SUDO_TIMESTAMP_TIMEOUT_MINUTES minutes."
     return 0
   fi
@@ -1019,30 +1139,67 @@ main() {
   local verify_expect_mlx
   local verify_expect_powerlevel10k
   local verify_expect_sudo_timestamp_timeout
+  local verify_mode=--full
 
+  # tee changes stdout into a pipe. Capture prompt eligibility on the original
+  # terminal so piped input stays unattended and terminal users can answer.
+  if is_interactive; then INTERACTIVE_INPUT=1; fi
+  trap 'on_err "$BASH_COMMAND" "$LINENO" "$?"' ERR
+  trap 'finish_run "$?"' EXIT
+  start_run_logging
+  begin_stage "preflight and Git identity"
   require_macos
-  ensure_existing_ssh_setup
-  apply_shared_ssh_permissions
-
   if ! bool_is_true "$NO_NET" && ! has_internet; then
     warn "Internet connectivity was not detected. Switching to NO_NET=1 and running local-only steps."
     NO_NET=1
   fi
 
+  if bool_is_true "$NO_NET"; then
+    verify_mode=--local
+    export HOMEBREW_NO_AUTO_UPDATE=1
+    log "Local-only plan: check SSH, configure available local tools and selected settings, then verify them. Downloads and full tool verification are deferred."
+  else
+    log "Plan: check prerequisites, install missing tools, apply selected local settings, then verify the setup."
+  fi
+  verify_expect_mlx=0
+  if bool_is_true "$INSTALL_AI_ENV" && bool_is_true "$INSTALL_MLX" && [ "$(uname -m)" = arm64 ]; then
+    verify_expect_mlx=1
+  fi
+  print_selection "Local settings" "$APPLY_MACOS_DEFAULTS" "macOS defaults" "$APPLY_DOTFILES" "shell dotfiles" \
+    "$INSTALL_TAILSCALE" "Tailscale at system boot" "$ENABLE_FIREWALL" "firewall" \
+    "$ENABLE_TOUCH_ID_FOR_SUDO" "Touch ID for sudo" "$CONFIGURE_SUDO_TIMESTAMP_TIMEOUT" "sudo timeout"
+  if ! bool_is_true "$NO_NET"; then
+    print_selection "Optional software" "$INSTALL_GUI_APPS" "core GUI apps" "$INSTALL_DOCKER" "Docker" \
+      "$INSTALL_CODEX" "Codex CLI" "$INSTALL_CLAUDE_CODE" "Claude Code" "$INSTALL_GITHUB_COPILOT_CLI" "Copilot CLI" \
+      "$INSTALL_CODEX_APP" "Codex app" "$INSTALL_CLAUDE_APP" "Claude app" "$INSTALL_EXTRA_CLIS" "extra CLI tools" \
+      "$INSTALL_AI_ENV" "managed Python" "$verify_expect_mlx" "MLX" "$INSTALL_MINICONDA" "Miniconda" \
+      "$INSTALL_OLLAMA" "Ollama" "$INSTALL_LLAMA_CPP" "llama.cpp" "$INSTALL_TAILSCALE" "Tailscale" \
+      "$INSTALL_GO" "Go" "$INSTALL_RUST" "Rust" "$INSTALL_DEV_FONTS" "developer fonts" \
+      "$USE_POWERLEVEL10K_PROMPT" "Powerlevel10k" "$INSTALL_FIREFOX" "Firefox" "$INSTALL_CHROME" "Chrome"
+  fi
+  ensure_existing_ssh_setup
+  apply_shared_ssh_permissions
   if ! bool_is_true "$NO_NET"; then
     ensure_xcode_clt
   fi
 
   collect_preflight_inputs
   persist_preflight_git_identity
+  finish_stage
 
+  begin_stage "administrator setup"
   if ensure_sudo_session; then
     HAVE_SUDO=1
     start_sudo_keepalive
     maybe_configure_sudo_timestamp_timeout
+    finish_stage
+  else
+    warn "Administrator settings were skipped. Tailscale boot registration requires sudo."
+    ACTIVE_STAGE=""
   fi
 
   if ! bool_is_true "$NO_NET"; then
+    begin_stage "Homebrew and selected tools"
     ensure_homebrew
     maybe_update_brew
     install_brew_bundle_file "$SCRIPT_DIR/Brewfile.core" "core CLI packages"
@@ -1074,15 +1231,22 @@ main() {
     maybe_install_powerlevel10k
     maybe_install_firefox
     maybe_install_chrome
+    finish_stage
   else
-    warn "Skipping network-backed installs because NO_NET=1."
+    log "Deferring Homebrew package installs and upgrades until an online run."
+    begin_stage "local Tailscale service check"
+    maybe_install_tailscale
+    finish_stage
   fi
 
+  begin_stage "local configuration"
   configure_git
   configure_azure_cli
 
   if bool_is_true "$APPLY_MACOS_DEFAULTS"; then
     "$SCRIPT_DIR/apply_defaults.sh"
+  else
+    log "Skipping macOS defaults (APPLY_MACOS_DEFAULTS=0)."
   fi
 
   # Layer opinionated dotfiles (tmux / claude / codex / managed zsh) AFTER
@@ -1090,33 +1254,35 @@ main() {
   # files we just staged.
   if bool_is_true "$APPLY_DOTFILES"; then
     "$SCRIPT_DIR/apply_dotfiles.sh"
+  else
+    log "Skipping shell dotfiles (APPLY_DOTFILES=0)."
   fi
 
   maybe_enable_touch_id_for_sudo
   maybe_enable_firewall
+  finish_stage
 
   if bool_is_true "$INSTALL_AI_ENV" && ! bool_is_true "$NO_NET"; then
+    begin_stage "managed Python environment"
     "$SCRIPT_DIR/setup_python_ai.sh"
+    finish_stage
     append_next_step "Open a new shell so the managed 'main' Python environment at $(default_main_venv_dir) auto-activates. Use 'mainoff' to return to plain Homebrew Python, 'mainon' to re-enter it, and 'condaon' when you want Miniconda instead."
   elif bool_is_true "$INSTALL_AI_ENV"; then
     warn "Skipping managed 'main' Python environment installation because NO_NET=1."
+  else
+    log "Skipping the managed Python environment and MLX (INSTALL_AI_ENV=0)."
   fi
 
-  append_next_step "Run 'gh auth login' if you want GitHub CLI authentication and git credential helpers to work immediately."
-  append_next_step "Run 'az login' if you want Azure CLI authentication. Azure CLI dynamic extension installs are preconfigured to use your user-scoped macOS directory."
+  if command_exists gh; then append_next_step "Use 'gh auth login' for GitHub CLI authentication."; fi
+  if command_exists az; then append_next_step "Use 'az login' for Azure CLI authentication."; fi
   append_next_step "If you need the full Apple SDKs for iOS or simulator work, install Xcode from the App Store and then run 'sudo xcodebuild -license accept'."
   append_next_step "Add Terminal or iTerm2 to Full Disk Access if a tool needs broader filesystem visibility."
 
-  if ! bool_is_true "$APPLY_DOTFILES"; then
+  if ! bool_is_true "$APPLY_DOTFILES" && [ -f "$HOME/.config/pcprep/macos-shellenv.sh" ]; then
     append_next_step "Open a new terminal (or source ~/.config/pcprep/macos-shellenv.sh) so Homebrew, ~/.local/bin, and cargo PATH changes are active in future shells."
     if bool_is_true "$USE_POWERLEVEL10K_PROMPT"; then
       append_next_step "USE_POWERLEVEL10K_PROMPT=1 was requested, but APPLY_DOTFILES=0 leaves your existing ~/.zshrc untouched. Re-run with APPLY_DOTFILES=1 if you want pcprep to manage and enable the Powerlevel10k prompt for zsh."
     fi
-  fi
-
-  verify_expect_mlx="$INSTALL_MLX"
-  if [ "$(uname -m)" != "arm64" ]; then
-    verify_expect_mlx=0
   fi
 
   verify_expect_powerlevel10k=0
@@ -1129,35 +1295,49 @@ main() {
     verify_expect_sudo_timestamp_timeout=1
   fi
 
-  if ! bool_is_true "$NO_NET"; then
-    EXPECT_GUI_APPS="$INSTALL_GUI_APPS" \
-    EXPECT_DOCKER="$INSTALL_DOCKER" \
-    EXPECT_GITHUB_COPILOT_CLI="$INSTALL_GITHUB_COPILOT_CLI" \
-    EXPECT_CODEX_APP="$INSTALL_CODEX_APP" \
-    EXPECT_CLAUDE_APP="$INSTALL_CLAUDE_APP" \
-    EXPECT_CODEX="$INSTALL_CODEX" \
-    EXPECT_CLAUDE="$INSTALL_CLAUDE_CODE" \
-    EXPECT_AI_ENV="$INSTALL_AI_ENV" \
-    EXPECT_MINICONDA="$INSTALL_MINICONDA" \
-    EXPECT_DOTFILES="$APPLY_DOTFILES" \
-    EXPECT_POWERLEVEL10K="$verify_expect_powerlevel10k" \
-    EXPECT_OLLAMA="$INSTALL_OLLAMA" \
-    EXPECT_DEV_FONTS="$INSTALL_DEV_FONTS" \
-    EXPECT_RUST="$INSTALL_RUST" \
-    EXPECT_GO="$INSTALL_GO" \
-    EXPECT_TAILSCALE="$INSTALL_TAILSCALE" \
-    EXPECT_MLX="$verify_expect_mlx" \
-    EXPECT_LLAMA_CPP="$INSTALL_LLAMA_CPP" \
-    EXPECT_EXTRA_CLIS="$INSTALL_EXTRA_CLIS" \
-    EXPECT_FIREFOX="$INSTALL_FIREFOX" \
-    EXPECT_CHROME="$INSTALL_CHROME" \
-    EXPECT_SUDO_TIMESTAMP_TIMEOUT="$verify_expect_sudo_timestamp_timeout" \
-    SUDO_TIMESTAMP_TIMEOUT_MINUTES="$SUDO_TIMESTAMP_TIMEOUT_MINUTES" \
-    "$SCRIPT_DIR/verify_setup.sh"
-  fi
+  begin_stage "${verify_mode#--} verification"
+  EXPECT_MACOS_DEFAULTS="$APPLY_MACOS_DEFAULTS" \
+  EXPECT_ADMIN_SETTINGS="$HAVE_SUDO" ENABLE_TOUCH_ID_FOR_SUDO="$ENABLE_TOUCH_ID_FOR_SUDO" \
+  ENABLE_FIREWALL="$ENABLE_FIREWALL" ENABLE_FIREWALL_STEALTH="$ENABLE_FIREWALL_STEALTH" \
+  EXPECT_GUI_APPS="$INSTALL_GUI_APPS" \
+  EXPECT_DOCKER="$INSTALL_DOCKER" \
+  EXPECT_GITHUB_COPILOT_CLI="$INSTALL_GITHUB_COPILOT_CLI" \
+  EXPECT_CODEX_APP="$INSTALL_CODEX_APP" \
+  EXPECT_CLAUDE_APP="$INSTALL_CLAUDE_APP" \
+  EXPECT_CODEX="$INSTALL_CODEX" \
+  EXPECT_CLAUDE="$INSTALL_CLAUDE_CODE" \
+  EXPECT_AI_ENV="$INSTALL_AI_ENV" \
+  EXPECT_MINICONDA="$INSTALL_MINICONDA" \
+  EXPECT_DOTFILES="$APPLY_DOTFILES" \
+  EXPECT_POWERLEVEL10K="$verify_expect_powerlevel10k" \
+  EXPECT_OLLAMA="$INSTALL_OLLAMA" \
+  EXPECT_DEV_FONTS="$INSTALL_DEV_FONTS" \
+  EXPECT_RUST="$INSTALL_RUST" \
+  EXPECT_GO="$INSTALL_GO" \
+  EXPECT_TAILSCALE="$INSTALL_TAILSCALE" \
+  EXPECT_TAILSCALE_BOOT="$TAILSCALE_BOOT_CONFIGURED" \
+  EXPECT_MLX="$verify_expect_mlx" \
+  EXPECT_LLAMA_CPP="$INSTALL_LLAMA_CPP" \
+  EXPECT_EXTRA_CLIS="$INSTALL_EXTRA_CLIS" \
+  EXPECT_FIREFOX="$INSTALL_FIREFOX" \
+  EXPECT_CHROME="$INSTALL_CHROME" \
+  EXPECT_SUDO_TIMESTAMP_TIMEOUT="$verify_expect_sudo_timestamp_timeout" \
+  SUDO_TIMESTAMP_TIMEOUT_MINUTES="$SUDO_TIMESTAMP_TIMEOUT_MINUTES" \
+  "$SCRIPT_DIR/verify_setup.sh" "$verify_mode"
+  finish_stage
 
   print_next_steps
-  log "Bootstrap completed."
+  if bool_is_true "$NO_NET"; then
+    log "Local setup completed and verified. Package installation, upgrades and full verification are deferred."
+    if bool_is_true "$INSTALL_TAILSCALE" && [ "$TAILSCALE_BOOT_CONFIGURED" -eq 0 ]; then
+      warn "Tailscale system boot registration is also deferred."
+    fi
+    printf 'When online, rerun: NO_NET=0 bash %q\n' "$SCRIPT_DIR/prepare_new_box.sh"
+  else
+    log "Bootstrap completed. All requested verification checks passed."
+  fi
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

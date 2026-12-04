@@ -71,6 +71,10 @@ command_exists() {
   command -v "$1" >/dev/null 2>&1
 }
 
+git_is_available() {
+  command_exists git && { [ "$(command -v git)" != /usr/bin/git ] || xcode-select -p >/dev/null 2>&1; }
+}
+
 # Flexible boolean parser.  Treats 1/y/Y/yes/YES/true/TRUE/on/ON as truthy,
 # anything else (including empty/unset via "${1:-0}") as falsy.  Returns 0
 # for truthy, 1 for falsy so it composes naturally with `if bool_is_true …`.
@@ -110,7 +114,7 @@ ensure_dir() {
 ensure_file() {
   local target_file="$1"
   ensure_dir "$(dirname "$target_file")"
-  touch "$target_file"
+  if [ ! -e "$target_file" ]; then touch "$target_file"; fi
 }
 
 # Append a line to a file only if no identical line is already present
@@ -126,63 +130,59 @@ ensure_line_in_file() {
   fi
 }
 
-# Remove an exact line from a file if it exists (fixed-string, whole-line
-# match).  Used for one-time migration away from older unmanaged snippets when
-# we replace them with fenced managed blocks.
-remove_exact_line_from_file() {
-  local target_file="$1"
-  local unwanted_line="$2"
-  local temp_file
-
-  if [ ! -f "$target_file" ]; then
-    return 0
-  fi
-
-  temp_file="$(mktemp "${TMPDIR:-/tmp}/pcprep-mac.XXXXXX")"
-  grep -Fvx "$unwanted_line" "$target_file" > "$temp_file" || true
-  cat "$temp_file" > "$target_file"
-  rm -f "$temp_file"
-}
-
-# Maintain a fenced "managed block" inside a file.  On each call we strip any
-# existing block bounded by block_start/block_end and append a fresh copy of
-# block_content between those markers.  This gives us idempotent updates to
-# generated config without ever owning the user's whole file.
-#   $1: target file
-#   $2: opening marker line (e.g. "# >>> pcprep macos shellenv >>>")
-#   $3: closing marker line
-#   $4: block body (may be multi-line; no markers needed, we add them)
-upsert_managed_block() {
+# Replace one fenced block in place, or append it on the first run. The optional
+# fifth argument is an old unfenced source line to migrate in the same write.
+upsert_managed_block() (
   local target_file="$1"
   local block_start="$2"
   local block_end="$3"
-  local block_content="$4"
-  local temp_file
+  local temp_file link input=/dev/null
 
-  ensure_file "$target_file"
-  temp_file="$(mktemp "${TMPDIR:-/tmp}/pcprep-mac.XXXXXX")"
+  while [ -L "$target_file" ]; do
+    [ -e "$target_file" ] || die "Cannot resolve profile symlink $target_file."
+    link="$(readlink "$target_file")" || exit 1
+    case "$link" in
+      /*) target_file="$link" ;;
+      *)  target_file="$(dirname "$target_file")/$link" ;;
+    esac
+  done
+  ensure_dir "$(dirname "$target_file")" || exit 1
+  temp_file="$(mktemp "$(dirname "$target_file")/.pcprep-profile.XXXXXX")" || exit 1
+  trap 'rm -f "$temp_file"' EXIT
+  if [ -e "$target_file" ]; then
+    [ -f "$target_file" ] || die "Expected a regular profile at $target_file."
+    cp -p "$target_file" "$temp_file" || exit 1
+    input="$target_file"
+  fi
 
-  # Pass 1: write every line of the existing file EXCEPT the currently
-  # managed block (if any) into a temp file.
-  awk -v start="$block_start" -v end="$block_end" '
-    $0 == start { skip = 1; next }
-    $0 == end   { skip = 0; next }
-    skip != 1   { print }
-  ' "$target_file" > "$temp_file"
-
-  # Pass 2: rewrite the target as [existing content, blank line, fresh block].
-  {
-    cat "$temp_file"
-    if [ -s "$temp_file" ]; then
-      printf '\n'
+  if ! PCPREP_BODY="$4" PCPREP_LEGACY_LINE="${5:-}" awk -v start="$block_start" -v end="$block_end" '
+    function write_block() { print start; print ENVIRON["PCPREP_BODY"]; print end }
+    /^# >>> pcprep .* >>>$/ {
+      if (closing != "") exit 1
+      closing = $0; sub(/^# >>> /, "# <<< ", closing); sub(/ >>>$/, " <<<", closing)
+    }
+    /^# <<< pcprep .* <<<$/ { if ($0 != closing) exit 1; closing = "" }
+    $0 == start { if (seen++) exit 1; inside = 1; write_block(); next }
+    $0 == end   { if (!inside) exit 1; inside = 0; next }
+    inside { next }
+    length($0) && $0 == ENVIRON["PCPREP_LEGACY_LINE"] { next }
+    { print; last = $0 }
+    END {
+      if (inside || closing != "") exit 1
+      if (!seen) { if (length(last)) print ""; write_block() }
+    }
+  ' "$input" > "$temp_file"; then
+    die "Could not update $target_file. Check the markers '$block_start' and '$block_end'. The original file was preserved."
+  fi
+  if [ -f "$target_file" ]; then
+    if cmp -s "$temp_file" "$target_file"; then
+      return 0
+    elif [ "$?" -ne 1 ]; then
+      die "Could not compare the proposed update with $target_file. The original file was preserved."
     fi
-    printf '%s\n' "$block_start"
-    printf '%s\n' "$block_content"
-    printf '%s\n' "$block_end"
-  } > "$target_file"
-
-  rm -f "$temp_file"
-}
+  fi
+  mv -f "$temp_file" "$target_file"
+)
 
 # Return 0 if the machine can reach the public internet.  Prefers a lightweight
 # HTTPS HEAD probe because many corporate/captive networks block ICMP; falls
@@ -205,6 +205,19 @@ run_sudo() {
   else
     sudo "$@"
   fi
+}
+
+# Query the system instance. A transient 'services run' job can be running
+# without being registered. Older Homebrew reports registration via file.
+tailscale_service_state() {
+  if ! run_sudo "$1" services info --json tailscale | jq -er '
+    .[] | select(.name == "tailscale" and (.running | type) == "boolean" and (.loaded | type) == "boolean") |
+    if .running and (if has("registered") then .registered else ((.file // "") | startswith("/Library/LaunchDaemons/")) end)
+    then "ready" elif .loaded or .running then "loaded" else "stopped" end'; then
+    warn "Could not read the system Tailscale service state. Check 'sudo brew services info tailscale'."
+    return 1
+  fi
+  return 0
 }
 
 # Establish a cached sudo session at the start of a script so later privileged
@@ -340,16 +353,25 @@ find_ai_python_bin() {
   find_main_python_bin "$@"
 }
 
-# Read a value from the user's global Git config files without invoking `git`.
-# This keeps early prompt-suppression logic safe even before Xcode CLT / Git is
-# guaranteed to be runnable. Supports simple section.key lookups such as
-# `user.name` and `user.email`, which is all the bootstrap currently needs.
+# Let Git resolve includes and quoting when available. The fallback reads simple
+# identity keys without launching Apple's developer tools installer offline.
 git_global_config_get() {
   local key="$1"
   local section="${key%%.*}"
   local field="${key#*.}"
   local config_file
   local value
+  local status
+
+  if git_is_available; then
+    if value="$(git config --global --includes --get "$key")"; then
+      printf '%s\n' "$value"
+    else
+      status=$?
+      [ "$status" -eq 1 ] || return "$status"
+    fi
+    return 0
+  fi
 
   for config_file in "$HOME/.gitconfig" "${XDG_CONFIG_HOME:-$HOME/.config}/git/config"; do
     if [ ! -f "$config_file" ]; then

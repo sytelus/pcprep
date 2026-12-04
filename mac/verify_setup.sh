@@ -24,6 +24,13 @@ source "$SCRIPT_DIR/common.sh"
 
 require_macos
 
+VERIFY_MODE="${1:---full}"
+case "$VERIFY_MODE" in
+  --local) export HOMEBREW_NO_AUTO_UPDATE=1 ;;
+  --full) ;;
+  *) die "Usage: bash mac/verify_setup.sh [--local|--full]" ;;
+esac
+
 # Python formula we expect to find on PATH.  Derived from the same env var
 # setup_python_ai.sh uses so the two scripts always agree on which minor
 # version to validate.  "python@3.12" -> "3.12".
@@ -59,11 +66,8 @@ MAIN_VENV_DIR="$(default_main_venv_dir)"
 EXPECT_SUDO_TIMESTAMP_TIMEOUT="${EXPECT_SUDO_TIMESTAMP_TIMEOUT:-1}"
 SUDO_TIMESTAMP_TIMEOUT_MINUTES="${SUDO_TIMESTAMP_TIMEOUT_MINUTES:-30}"
 
-if [ -n "${EXPECT_MLX+x}" ]; then
-  EXPECT_MLX="${EXPECT_MLX:-0}"
-elif [ "$(uname -m)" = "arm64" ]; then
-  EXPECT_MLX=1
-else
+EXPECT_MLX="${EXPECT_MLX:-1}"
+if ! bool_is_true "$EXPECT_AI_ENV" || [ "$(uname -m)" != arm64 ]; then
   EXPECT_MLX=0
 fi
 
@@ -164,7 +168,7 @@ check_git_global_value() {
   if printf '%s\n' "$actual_values" | grep -Fxq "$expected_value"; then
     pass "$label"
   else
-    fail "$label"
+    fail "Git setting $key does not contain the expected value '$expected_value'."
   fi
 }
 
@@ -335,6 +339,94 @@ check_brewfile() {
   fi
 }
 
+finish_verification() {
+  if [ "$FAILURES" -ne 0 ]; then
+    printf '%s[FAIL] Verification completed with %s failing check(s).\n' "$PCPREP_PREFIX" "$FAILURES" >&2
+    exit 1
+  fi
+  pass "$1"
+}
+
+# These checks read back local settings and can run before packages exist.
+if [ "$(stat -L -f '%Lp' "$HOME/.ssh")" = 700 ]; then
+  pass "SSH directory permissions are 700."
+else
+  fail "Expected permissions 700 on $HOME/.ssh."
+fi
+if git_is_available; then
+  check_git_global_value 'url.ssh://git@github.com/.insteadOf' 'https://github.com/' "GitHub HTTPS remotes are rewritten to SSH."
+  check_git_global_value core.excludesfile "$HOME/.gitignore_global" "Git uses the managed global ignore file."
+elif [ "$VERIFY_MODE" = --local ]; then
+  warn "Local Git checks deferred until Git is available."
+else
+  fail "Git is unavailable."
+fi
+if command_exists az; then
+  check_azure_cli_extension_setup
+elif [ "$VERIFY_MODE" = --local ]; then
+  warn "Azure CLI configuration deferred until Azure CLI is installed."
+fi
+if bool_is_true "$EXPECT_SUDO_TIMESTAMP_TIMEOUT"; then check_sudo_timestamp_timeout; fi
+
+if bool_is_true "${EXPECT_MACOS_DEFAULTS:-1}"; then
+  if [ "$(defaults read com.apple.finder FXDefaultSearchScope)" = SCcf ] &&
+     [ "$(defaults read NSGlobalDomain AppleShowAllFiles)" = 1 ]; then
+    pass "Finder searches the current folder and native file dialogs show hidden items."
+  else
+    fail "Finder search scope or global hidden-file visibility differs from the requested settings."
+  fi
+fi
+if bool_is_true "$EXPECT_DOTFILES"; then
+  for fragment in pcprep-shell.zsh pcprep-shell.bash pcprep-shell.common.sh pcprep-aliases.sh; do
+    check_path_exists "$HOME/.config/pcprep/$fragment" "Managed shell fragment"
+  done
+  if grep -Fq 'pcprep-shell.zsh' "$HOME/.zshrc" && grep -Fq 'pcprep-shell.bash' "$HOME/.bashrc"; then
+    pass "The zsh and Bash profiles source their managed fragments."
+  else
+    fail "The managed shell startup lines are missing."
+  fi
+fi
+if bool_is_true "${EXPECT_ADMIN_SETTINGS:-0}"; then
+  if bool_is_true "${ENABLE_TOUCH_ID_FOR_SUDO:-1}" && [ -f /etc/pam.d/sudo_local.template ]; then
+    if grep -Eq '^[[:space:]]*auth[[:space:]]+sufficient[[:space:]]+pam_tid\.so' /etc/pam.d/sudo_local; then
+      pass "Touch ID is configured for sudo."
+    else
+      fail "Missing Touch ID configuration for sudo."
+    fi
+  fi
+  if bool_is_true "${ENABLE_FIREWALL:-1}"; then
+    firewall=/usr/libexec/ApplicationFirewall/socketfilterfw
+    if run_sudo "$firewall" --getglobalstate | grep -Eq 'State = [12]'; then
+      pass "The macOS application firewall is enabled."
+    else
+      fail "Could not confirm that the macOS application firewall is enabled."
+    fi
+    if bool_is_true "${ENABLE_FIREWALL_STEALTH:-0}"; then
+      if run_sudo "$firewall" --getstealthmode | grep -Eiq 'enabled|mode (is )?on'; then
+        pass "Firewall stealth mode is enabled."
+      else
+        fail "Could not confirm firewall stealth mode."
+      fi
+    fi
+  fi
+fi
+if [ "$VERIFY_MODE" = --local ]; then
+  EXPECT_TAILSCALE_BOOT="${EXPECT_TAILSCALE_BOOT:-0}"
+fi
+if bool_is_true "${EXPECT_TAILSCALE_BOOT:-$EXPECT_TAILSCALE}"; then
+  # Offline runs may have found brew outside the login shell's PATH.
+  if ! command_exists brew; then PATH="$PATH:$(brew_prefix_guess)/bin"; fi
+  if command_exists brew && [ "$(tailscale_service_state "$(command -v brew)")" = ready ]; then
+    pass "Tailscale is running and registered for system boot."
+  else
+    fail "Could not confirm the Tailscale system boot service. Check 'sudo brew services info tailscale'."
+  fi
+fi
+if [ "$VERIFY_MODE" = --local ]; then
+  finish_verification "Local verification completed. Downloaded tools and packages were deferred."
+  exit 0
+fi
+
 # --- Foundation checks -----------------------------------------------------
 
 # Xcode Command Line Tools are a hard prerequisite for Homebrew itself.
@@ -348,20 +440,11 @@ fi
 # coverage comes from check_brewfile below so we do not duplicate the Brewfile
 # contents here.
 check_command brew "Homebrew"
-check_command git  "Git"
-check_git_global_value \
-  'url.ssh://git@github.com/.insteadOf' \
-  'https://github.com/' \
-  "GitHub HTTPS remotes are rewritten to SSH."
 check_command uv   "uv"
 check_command node "Node.js"
 check_command npm  "npm"
 check_command az "Azure CLI"
 check_command azcopy "AzCopy"
-check_azure_cli_extension_setup
-if bool_is_true "$EXPECT_SUDO_TIMESTAMP_TIMEOUT"; then
-  check_sudo_timestamp_timeout
-fi
 check_command tmux "tmux"
 check_command zellij "zellij"
 check_command pv "pv"
@@ -375,7 +458,6 @@ check_command pkg-config "pkg-config"
 check_command "python${PYTHON_MINOR}" "Python ${PYTHON_MINOR} (from ${PYTHON_FORMULA})"
 check_c_cpp_toolchain
 
-PYTHON_BIN="$(find_brew_python_bin "$PYTHON_FORMULA" || true)"
 MAIN_PYTHON_BIN="$(find_main_python_bin "$PYTHON_FORMULA" || true)"
 
 # Validate the full CLI manifest in one shot.  Any missing formula surfaces
@@ -532,10 +614,6 @@ fi
 
 if bool_is_true "$EXPECT_DOTFILES"; then
   check_path_exists "$HOME/.config/pcprep/macos-shellenv.sh" "Managed shellenv fragment"
-  check_path_exists "$HOME/.config/pcprep/pcprep-shell.zsh" "Managed zsh shell fragment"
-  check_path_exists "$HOME/.config/pcprep/pcprep-shell.bash" "Managed bash shell fragment"
-  check_path_exists "$HOME/.config/pcprep/pcprep-shell.common.sh" "Managed shared shell fragment"
-  check_path_exists "$HOME/.config/pcprep/pcprep-aliases.sh" "Managed alias layer"
 fi
 
 if bool_is_true "$EXPECT_POWERLEVEL10K"; then
@@ -544,7 +622,7 @@ if bool_is_true "$EXPECT_POWERLEVEL10K"; then
 fi
 
 if bool_is_true "$EXPECT_EXTRA_CLIS"; then
-  check_command tlrc "tlrc"
+  check_command tldr "tldr (tlrc formula)"
   check_brew_formula ncdu "ncdu"
   check_brew_formula moreutils "moreutils"
   check_command rename "rename"
@@ -604,9 +682,4 @@ fi
 
 # --- Summary ---------------------------------------------------------------
 
-if [ "$FAILURES" -ne 0 ]; then
-  fail "Verification completed with $FAILURES failing check(s)."
-  exit 1
-fi
-
-pass "Verification completed successfully."
+finish_verification "Full verification completed successfully."

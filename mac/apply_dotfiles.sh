@@ -7,8 +7,8 @@
 # - Never clobber an existing user-edited config.  Files in ~/ that the user
 #   may have customized (.tmux.conf, ~/.claude/settings.json,
 #   ~/.codex/config.toml) are copied COPY-IF-ABSENT.
-# - The managed shell fragments under ~/.config/pcprep/ ARE rewritten on every
-#   run because they live in a directory we own and are sourced from fenced
+# - The managed shell fragments under ~/.config/pcprep/ are updated when the
+#   repo copy changes. They live in a directory we own and are sourced from fenced
 #   managed blocks in ~/.zshrc / ~/.bashrc / ~/.bash_profile.
 # - All changes are reversible without this script by:
 #     1. Deleting ~/.config/pcprep/ managed shell files
@@ -145,16 +145,24 @@ done
 PCPREP_CONFIG_DIR="$HOME/.config/pcprep"
 ensure_dir "$PCPREP_CONFIG_DIR"
 
-cp "$MAC_DOTFILES_DIR/pcprep-shell.zsh" "$PCPREP_CONFIG_DIR/pcprep-shell.zsh"
-cp "$MAC_DOTFILES_DIR/pcprep-shell.bash" "$PCPREP_CONFIG_DIR/pcprep-shell.bash"
-cp "$MAC_DOTFILES_DIR/pcprep-shell.common.sh" "$PCPREP_CONFIG_DIR/pcprep-shell.common.sh"
-cp "$MAC_DOTFILES_DIR/pcprep-p10k.zsh" "$PCPREP_CONFIG_DIR/pcprep-p10k.zsh"
-cp "$UBUNTU_DOTFILES_DIR/.bash_aliases" "$PCPREP_CONFIG_DIR/pcprep-aliases.sh"
-log "Wrote managed bash/zsh shell fragments under $PCPREP_CONFIG_DIR"
+sync_fragment() {
+  if [ -f "$2" ] && cmp -s "$1" "$2"; then
+    log "Already current: $2"
+  else
+    cp "$1" "$2"
+    log "Updated $2."
+  fi
+}
+for fragment in pcprep-shell.zsh pcprep-shell.bash pcprep-shell.common.sh pcprep-p10k.zsh; do
+  sync_fragment "$MAC_DOTFILES_DIR/$fragment" "$PCPREP_CONFIG_DIR/$fragment"
+done
+sync_fragment "$UBUNTU_DOTFILES_DIR/.bash_aliases" "$PCPREP_CONFIG_DIR/pcprep-aliases.sh"
 
 # The source line we want in ~/.zshrc.  The guard ensures zsh does not
 # error out if the fragment is ever moved/deleted — sourcing silently
 # no-ops in that case.
+# Expand HOME when the generated line is sourced in a future shell.
+# shellcheck disable=SC2016
 zshrc_source_line='[ -f "$HOME/.config/pcprep/pcprep-shell.zsh" ] && source "$HOME/.config/pcprep/pcprep-shell.zsh"'
 
 # Use the upsert_managed_block helper so reruns replace the previous block
@@ -167,6 +175,7 @@ upsert_managed_block \
   "$zshrc_source_line"
 log "Ensured ~/.zshrc sources the pcprep managed fragment."
 
+# shellcheck disable=SC2016
 bashrc_source_line='[ -f "$HOME/.config/pcprep/pcprep-shell.bash" ] && . "$HOME/.config/pcprep/pcprep-shell.bash"'
 upsert_managed_block \
   "$HOME/.bashrc" \
@@ -178,6 +187,7 @@ log "Ensured ~/.bashrc sources the pcprep managed fragment."
 # Login bash on macOS reads ~/.bash_profile, not ~/.bashrc, so source ~/.bashrc
 # from a fenced block there as well.  The separate managed shellenv block from
 # prepare_new_box.sh remains responsible for Homebrew PATH setup.
+# shellcheck disable=SC2016
 bash_profile_block='if [ -f "$HOME/.bashrc" ]; then
   . "$HOME/.bashrc"
 fi'
@@ -188,6 +198,4 @@ upsert_managed_block \
   "$bash_profile_block"
 log "Ensured ~/.bash_profile sources ~/.bashrc for login bash shells."
 
-append_next_step "Dotfiles applied. Open a new terminal (or run 'exec zsh' / 'exec bash') so the updated shell fragments take effect. The managed blocks are marked by '>>> pcprep macos ... >>>' / '<<< pcprep macos ... <<<'; remove those blocks to uninstall."
-
-log "Dotfiles setup completed."
+log "Dotfiles setup completed. Open a new terminal to load the managed shell fragments."

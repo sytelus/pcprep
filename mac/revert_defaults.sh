@@ -25,6 +25,7 @@ defaults delete NSGlobalDomain ApplePressAndHoldEnabled >/dev/null 2>&1 || true
 defaults delete NSGlobalDomain KeyRepeat >/dev/null 2>&1 || true
 defaults delete NSGlobalDomain InitialKeyRepeat >/dev/null 2>&1 || true
 defaults delete NSGlobalDomain AppleShowAllExtensions >/dev/null 2>&1 || true
+defaults delete NSGlobalDomain AppleShowAllFiles >/dev/null 2>&1 || true
 
 defaults delete com.apple.finder ShowPathbar >/dev/null 2>&1 || true
 defaults delete com.apple.finder ShowStatusBar >/dev/null 2>&1 || true
