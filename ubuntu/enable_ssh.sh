@@ -1,128 +1,351 @@
 #!/usr/bin/env bash
-# Toggle public (internet-facing) SSH on a VPS that is otherwise reachable only via Tailscale.
-# See vps_secure.md section 8.
+# Manage UFW's TCP/22 rule for a VPS with OpenSSH and Tailscale. See vps_secure.md section 8.
 set -euo pipefail
-
-SCRIPT_NAME=$(basename "$0")
-TS_PORT=41641
+export LC_ALL=C
+name=${0##*/}
+ufw_cmd=(ufw)
+if (( EUID != 0 )); then ufw_cmd=(sudo ufw); fi
+tail_ips=()
 
 usage() {
     cat <<EOF
-Usage: $SCRIPT_NAME [--disable | --status | --help]
+Usage: $name [--enable | --disable | --status | --help]
 
-  (no option)  Re-open SSH (22/tcp) to the whole internet (IPv4 + IPv6).
-               Use when Tailscale is down and you got in via console/rescue.
-  --disable    Allow SSH only over Tailscale and close public 22/tcp:
-                 ufw allow in on tailscale0 to any port 22 proto tcp
-                 ufw delete allow 22/tcp
-                 ufw allow $TS_PORT/udp
-                 ufw status verbose
-               Refuses to run if Tailscale is not connected.
-  --status     Show firewall rules, Tailscale state and where SSH is reachable from.
-  --help       Show this help.
+  --enable   Add the unrestricted UFW allow rule for TCP/22 (also the default).
+  --disable  Allow TCP/22 on tailscale0 and UDP/41641, then remove the
+             unrestricted TCP/22 allow rule. Additional SSH rules are reported.
+  --status   Show UFW policy, local TCP/22 listeners, Tailscale and this session.
+  --help     Show this help.
+
+Changes require active UFW. Run --disable with a working tailnet login.
+Check actual reachability with a new SSH connection from the network of interest.
 EOF
 }
 
-need_ufw() {
-    command -v ufw >/dev/null || { echo "Error: ufw is not installed." >&2; exit 1; }
+run_ufw() {
+    local rc
+    "${ufw_cmd[@]}" "$@" || {
+        rc=$?
+        printf 'Error: ufw %s failed (exit %d).\n' "$*" "$rc" >&2
+        return "$rc"
+    }
 }
 
-tailscale_up() {
-    command -v tailscale >/dev/null && tailscale ip -4 >/dev/null 2>&1 \
-        && ip link show tailscale0 >/dev/null 2>&1
-}
-
-# IP of the SSH client for the current session, if any
-ssh_client_ip() {
-    echo "${SSH_CONNECTION:-}" | awk '{print $1}'
-}
-
-is_tailnet_ip() {
-    # Tailscale uses 100.64.0.0/10 (CGNAT) and fd7a:115c:a1e0::/48
-    case "$1" in
-        fd7a:115c:a1e0:*) return 0 ;;
-        100.*)
-            local second
-            second=$(echo "$1" | cut -d. -f2)
-            [[ $second -ge 64 && $second -le 127 ]] ;;
-        *) return 1 ;;
+read_firewall() {
+    firewall_state=unknown
+    firewall_report=''
+    if ! command -v ufw >/dev/null; then
+        echo 'Error: ufw is unavailable.' >&2
+        return 1
+    fi
+    firewall_report=$(run_ufw status verbose) || return "$?"
+    case ${firewall_report%%$'\n'*} in
+        'Status: active')
+            incoming_policy=$(awk '/^Default: / && $3 ~ /^\(incoming\),?$/ {print $2; exit}' <<< "$firewall_report") || return "$?"
+            public_families=$(ssh_rules public) || return "$?"
+            tailnet_families=$(ssh_rules tailnet) || return "$?"
+            other_allows=$(ssh_rules other) || return "$?"
+            firewall_state=active
+            ;;
+        'Status: inactive') firewall_state=inactive ;;
+        *) echo 'Error: unrecognized UFW status.' >&2; return 1 ;;
     esac
 }
 
-public_ssh_open() {
-    # A 22/tcp ALLOW rule that is not bound to an interface ("on ...")
-    sudo ufw status | grep -E '^22/tcp( \(v6\))? +ALLOW' | grep -vq ' on '
+require_active() {
+    read_firewall || return "$?"
+    if [[ $firewall_state != active ]]; then
+        echo 'Error: UFW is inactive. Its rules cannot control current SSH access.' >&2
+        return 1
+    fi
+}
+
+# Inspect one verbose UFW snapshot. Only an exact, unscoped 22/tcp ALLOW IN
+# from Anywhere is the rule this script deletes. Other possible matches are
+# evidence to show the operator, including app profiles, port ranges and LIMIT.
+ssh_rules() {
+    awk -v query="$1" -v local_ips="${tail_ips[*]}" '
+        function includes_22(dest,    words,n,ports,i,ends,p) {
+            sub(/ *\(.*/, "", dest)
+            n = split(dest, words, " ")
+            p = words[n]
+            if (p ~ /\/[a-z][a-z0-9-]*$/ && p !~ /\/tcp$/) return 0
+            sub(/\/tcp$/, "", p)
+            # A bare address, Anywhere, or an unfamiliar format may apply to all ports.
+            if (p !~ /^[0-9]+(:[0-9]+)?(,[0-9]+(:[0-9]+)?)*$/) return 1
+            n = split(p, ports, ",")
+            for (i = 1; i <= n; i++) {
+                split(ports[i], ends, ":")
+                if (ends[1]+0 <= 22 && (ends[2] == "" ? ends[1] : ends[2])+0 >= 22) return 1
+            }
+            return 0
+        }
+        {
+            row = $0
+            sub(/[[:space:]]+#.*/, "")
+            if (!match($0, /[[:space:]]+(ALLOW|LIMIT|DENY|REJECT) IN[[:space:]]+/)) next
+            dest = substr($0, 1, RSTART-1)
+            source = substr($0, RSTART+RLENGTH)
+            split(substr($0, RSTART, RLENGTH), action, " ")
+            sub(/[[:space:]]+$/, "", source)
+            family = ($0 ~ /\(v6\)|[[:xdigit:]]*:[[:xdigit:]]*:/) ? "IPv6" : "IPv4"
+            gsub(/ \(v6\)/, "", dest)
+            gsub(/ \(v6\)/, "", source)
+            split(dest, target, / on /)
+            iface = target[2]
+            if (!includes_22(target[1])) next
+            exact = (target[1] == "22/tcp" && action[1] == "ALLOW" && source == "Anywhere")
+            public_rule = (exact && iface == "")
+            tail_rule = (exact && iface == "tailscale0")
+            if ((query == "public" && public_rule) || (query == "tailnet" && tail_rule))
+                found[family] = 1
+            if (query == "other" && iface != "tailscale0" && !public_rule && action[1] ~ /^(ALLOW|LIMIT)$/)
+                print row
+            # Check blanket blocks in order. A source- or address-specific exception
+            # does not establish that every tailnet or public client is blocked.
+            port = target[1]
+            sub(/ *\(.*/, "", port)
+            any_dest = (port ~ /^(Anywhere|[0-9]+(:[0-9]+)?(,[0-9]+(:[0-9]+)?)*)(\/tcp)?$/)
+            any_source = (source ~ /^Anywhere(\/tcp)?([[:space:]]+\((log|log-all)\))?$/)
+            if (action[1] ~ /^(DENY|REJECT)$/ && any_dest && any_source) {
+                tail_family = (family == "IPv6" ? local_ips ~ /:/ : local_ips ~ /\./)
+                if (query == "tailnet-block" && tail_family && !tail_seen[family] &&
+                    (iface == "" || iface == "tailscale0")) print row
+                if (query == "public-block" && !public_seen[family] && iface == "") print row
+            }
+            if (tail_rule) tail_seen[family] = 1
+            if (public_rule) public_seen[family] = 1
+        }
+        END {
+            if (query == "public" || query == "tailnet") {
+                if (found["IPv4"]) printf "IPv4"
+                if (found["IPv6"]) printf "%sIPv6", found["IPv4"] ? " " : ""
+            }
+        }
+    ' <<< "$firewall_report"
+}
+
+report_firewall() {
+    if [[ -n $firewall_report ]]; then printf '%s\n' "$firewall_report"; fi
+    if [[ $firewall_state == active ]]; then
+        printf 'Public SSH rule (ufw allow 22/tcp): %s\n' "${public_families:-none listed}"
+        printf 'TCP/22 allow rule on tailscale0: %s\n' "${tailnet_families:-none listed}"
+        printf 'Incoming UFW policy for unmatched traffic: %s\n' "${incoming_policy:-unknown}"
+        if [[ -n $other_allows ]]; then
+            printf 'Other inbound rules that may allow TCP/22 outside tailscale0:\n%s\n' "$other_allows"
+        fi
+    elif [[ $firewall_state == inactive ]]; then
+        echo 'Public SSH: UNKNOWN (UFW is inactive).'
+    else
+        echo 'Public SSH: UNKNOWN (UFW status unavailable).'
+    fi
+}
+
+report_listeners() {
+    local listeners
+    if listeners=$(ss -H -ltn 'sport = :22'); then
+        listen_addresses=$(awk 'NF {print $4}' <<< "$listeners") || return "$?"
+        if [[ -n $listen_addresses ]]; then
+            printf 'Local TCP/22 listening addresses:\n%s\n' "$listen_addresses"
+        else
+            echo 'Local TCP/22 listeners: none.'
+        fi
+    else
+        echo 'Local TCP/22 listeners: UNKNOWN (ss failed).' >&2
+        return 1
+    fi
+}
+
+listens_on() {
+    local addr=$1 endpoint wildcard='0.0.0.0:22'
+    if [[ $addr == *:* ]]; then wildcard='[::]:22'; fi
+    while IFS= read -r endpoint; do
+        endpoint=${endpoint//%tailscale0/}
+        if [[ $endpoint == '*:22' || $endpoint == "$wildcard" ||
+              $endpoint == "$addr:22" || $endpoint == "[$addr]:22" ]]; then return 0; fi
+    done <<< "$listen_addresses"
+    return 1
+}
+
+# Require a running daemon and an assigned tailnet IP on the live kernel
+# interface. A cached IP alone can survive a stopped or disconnected daemon.
+report_tailscale() {
+    local summary iface_ips addr
+    local -a fields
+    tail_ips=()
+    if ! command -v tailscale >/dev/null; then
+        echo 'Tailscale: not installed.'
+        return 0
+    fi
+    if ! summary=$(tailscale status --json | python3 -c '
+import ipaddress, json, sys
+try:
+    status = json.load(sys.stdin)
+    backend = status["BackendState"]
+    if not isinstance(backend, str) or not backend.isalpha():
+        raise ValueError("invalid backend state")
+    node = status.get("Self") or {}
+    online = {True: "online", False: "offline"}.get(node.get("Online"), "unknown")
+    ips = status.get("TailscaleIPs") or node.get("TailscaleIPs") or []
+    print(backend, online, *(ipaddress.ip_address(ip) for ip in ips))
+except (ValueError, KeyError, AttributeError, TypeError):
+    sys.exit(1)
+'); then
+        echo 'Tailscale: UNKNOWN (could not read daemon status).' >&2
+        return 1
+    fi
+    read -r -a fields <<< "$summary"
+    printf 'Tailscale: %s (self %s).\n' "${fields[0]}" "${fields[1]}"
+    [[ ${fields[0]} == Running && ${fields[1]} == online ]] || return 0
+    if ! iface_ips=$(ip -o addr show dev tailscale0 up |
+        awk '$3 == "inet" || $3 == "inet6" {sub(/\/.*/, "", $4); printf " %s ", $4}'); then
+        echo 'Tailscale: could not inspect the tailscale0 interface.' >&2
+        return 1
+    fi
+    for addr in "${fields[@]:2}"; do
+        if [[ $iface_ips == *" $addr "* ]]; then tail_ips+=("$addr"); fi
+    done
+    if (( ${#tail_ips[@]} == 0 )); then
+        echo 'Tailscale: no assigned tailnet IP confirmed on an up tailscale0 interface.'
+        return 0
+    fi
+    printf 'Local tailscale0 addresses: %s\n' "${tail_ips[*]}"
+}
+
+report_session() {
+    local client client_port server port extra route='route unverified'
+    if [[ -z ${SSH_CONNECTION:-} ]]; then
+        echo 'Current session: no SSH connection information.'
+        return
+    fi
+    read -r client client_port server port extra <<< "$SSH_CONNECTION"
+    if [[ -z $port || -n $extra ]]; then
+        echo 'Current session: unrecognized SSH_CONNECTION.'
+        return
+    fi
+    if [[ " ${tail_ips[*]} " == *" $server "* ]]; then route='local Tailscale destination'; fi
+    printf 'Current SSH session: %s port %s -> %s port %s (%s).\n' "$client" "$client_port" "$server" "$port" "$route"
+    if [[ $port != 22 ]]; then echo 'This helper manages TCP/22 only.'; fi
+}
+
+reachability_note() {
+    echo 'External SSH reachability is unverified. Test a new login from outside the tailnet and one from inside it.'
 }
 
 do_status() {
-    need_ufw
-    echo "== Firewall (ufw) =="
-    sudo ufw status verbose
-    echo
-    echo "== Tailscale =="
-    if tailscale_up; then
-        echo "Connected. Tailnet IPs: $(tailscale ip | tr '\n' ' ')"
-        tailscale status 2>/dev/null | head -10
-    else
-        echo "NOT connected (or not installed)."
-    fi
-    echo
-    echo "== SSH reachability =="
-    if public_ssh_open; then
-        echo "Public SSH: OPEN (22/tcp reachable from the internet)"
-    else
-        echo "Public SSH: CLOSED"
-    fi
-    if sudo ufw status | grep -qE '^22/tcp.* on tailscale0 +ALLOW'; then
-        echo "Tailscale SSH: OPEN (22/tcp on tailscale0)"
-    else
-        echo "Tailscale SSH: no rule for tailscale0"
-    fi
-    local cip
-    cip=$(ssh_client_ip)
-    if [[ -n $cip ]]; then
-        if is_tailnet_ip "$cip"; then
-            echo "This session: from $cip (via Tailscale)"
-        else
-            echo "This session: from $cip (via PUBLIC internet)"
-        fi
+    local rc=0
+    read_firewall || rc=$?
+    report_firewall
+    report_listeners || rc=1
+    report_tailscale || rc=1
+    report_session
+    reachability_note
+    return "$rc"
+}
+
+check_prior_blocks() {
+    local blocks
+    blocks=$(ssh_rules "$1-block") || return "$?"
+    if [[ -n $blocks ]]; then
+        printf 'Error: a prior inbound UFW rule may block %s SSH access:\n%s\n' "$1" "$blocks" >&2
+        return 1
     fi
 }
 
 do_enable() {
-    need_ufw
-    echo "Opening public SSH (22/tcp) to the internet..."
-    sudo ufw allow 22/tcp comment 'SSH public (enable_ssh.sh)'
-    sudo ufw status verbose
-    echo
-    echo "Public SSH is OPEN. Close it again with: $SCRIPT_NAME --disable"
+    require_active
+    run_ufw allow 22/tcp comment 'SSH public (enable_ssh.sh)'
+    require_active
+    report_firewall
+    if [[ -z $public_families ]]; then
+        echo 'Error: UFW did not list the requested unrestricted TCP/22 allow rule.' >&2
+        return 1
+    fi
+    check_prior_blocks public
+    report_listeners
+    reachability_note
+}
+
+verify_tailnet_rule() {
+    local required_families=$1 family addr
+    shift
+    if [[ -z $tailnet_families ]]; then
+        echo 'Error: UFW did not list the replacement tailscale0 SSH rule.' >&2
+        return 1
+    fi
+    for family in $required_families; do
+        if [[ $tailnet_families != *"$family"* ]]; then
+            printf 'Error: missing %s tailscale0 allow rule. Check the UFW rules.\n' "$family" >&2
+            return 1
+        fi
+    done
+    for addr in "$@"; do
+        family=IPv4
+        if [[ $addr == *:* ]]; then family=IPv6; fi
+        if [[ $tailnet_families == *"$family"* ]]; then
+            check_prior_blocks tailnet
+            return
+        fi
+    done
+    echo 'Error: the tailscale0 SSH rule does not cover a usable tailnet address.' >&2
+    return 1
 }
 
 do_disable() {
-    need_ufw
-    if ! tailscale_up; then
-        echo "Error: Tailscale is not connected; closing public SSH could lock you out." >&2
-        echo "Run 'sudo tailscale up' first, verify 'ssh <user>@<vps>' over the tailnet, then retry." >&2
-        exit 1
+    local required_families addr
+    local -a ssh_ips
+    require_active
+    required_families=$public_families
+    if ! report_tailscale || (( ${#tail_ips[@]} == 0 )); then
+        echo 'Error: verify a working Tailscale connection before removing the public rule.' >&2
+        return 1
     fi
-    local cip
-    cip=$(ssh_client_ip)
-    if [[ -n $cip ]] && ! is_tailnet_ip "$cip"; then
-        echo "Warning: this session comes from $cip over the PUBLIC internet."
-        echo "It will stay connected, but new public logins will be blocked."
-        echo "Make sure 'ssh <user>@<vps>' over Tailscale works before you disconnect."
-        echo
+    report_session
+    echo 'Keep a separate tailnet SSH login open while changing these rules.'
+    check_prior_blocks tailnet
+    ssh_ips=("${tail_ips[@]}")
+    if [[ -n $public_families ]]; then
+        report_listeners
+        ssh_ips=()
+        for addr in "${tail_ips[@]}"; do
+            if listens_on "$addr"; then ssh_ips+=("$addr"); fi
+        done
+        if (( ${#ssh_ips[@]} == 0 )); then
+            echo 'Error: no TCP/22 listener confirmed for a local Tailscale address. Keeping the public rule.' >&2
+            return 1
+        fi
     fi
-    sudo ufw allow in on tailscale0 to any port 22 proto tcp comment 'SSH via Tailscale'
-    sudo ufw delete allow 22/tcp
-    sudo ufw allow "$TS_PORT/udp" comment 'Tailscale direct connections'
-    sudo ufw status verbose
+    run_ufw allow in on tailscale0 to any port 22 proto tcp comment 'SSH via Tailscale'
+    run_ufw allow 41641/udp comment 'Tailscale direct connections'
+
+    require_active
+    if [[ $public_families != "$required_families" ]]; then
+        echo 'Error: the public SSH rule changed during setup. Review UFW and retry.' >&2
+        return 1
+    fi
+    verify_tailnet_rule "$required_families" "${ssh_ips[@]}"
+    if [[ -n $public_families ]]; then
+        run_ufw delete allow 22/tcp
+        require_active
+        verify_tailnet_rule "$required_families" "${ssh_ips[@]}"
+    else
+        echo 'No unrestricted TCP/22 allow rule to remove.'
+    fi
+    report_firewall
+    if [[ -n $public_families || -n $other_allows || ! $incoming_policy =~ ^(deny|reject)$ ]]; then
+        echo 'Error: the listed rules or incoming policy could still allow TCP/22 outside tailscale0. Review the UFW report.' >&2
+        return 1
+    fi
+    echo 'UFW lists the tailscale0 SSH allow rule and a restrictive incoming default.'
+    reachability_note
 }
 
-case "${1:-}" in
-    "")          do_enable ;;
-    --disable)   do_disable ;;
-    --status)    do_status ;;
-    -h|--help)   usage ;;
-    *)           echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+if (( $# > 1 )); then usage >&2; exit 2; fi
+if (( $# == 0 )); then set -- --enable; fi
+case $1 in
+    --enable)     do_enable ;;
+    --disable)    do_disable ;;
+    --status)     do_status ;;
+    -h|--help)    usage ;;
+    *)            printf 'Unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
 esac

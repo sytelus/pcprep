@@ -1,7 +1,7 @@
 # Securing an Ubuntu VPS
 
 A short checklist of what to lock down on a fresh internet-facing Ubuntu VPS, why, and how.
-Assumes key-only SSH, `ufw` and `fail2ban` are already in place (see `vps_setup.sh`).
+Assumes key-only SSH, `ufw` and `fail2ban` are already in place (see `vps_harden.sh`).
 
 Back up before changing anything, and keep your current SSH session open until a *new*
 login works:
@@ -305,6 +305,15 @@ On **OVHcloud**:
 Other providers have similar options: a serial/VNC console and a rescue or recovery boot.
 
 ### 8.6 Close port 22 to the internet
+
+From the repository root, run `./ubuntu/enable_ssh.sh --status` to inspect UFW,
+local TCP/22 listeners, and Tailscale. Inactive UFW leaves public reachability
+unknown. Use the two SSH login tests below to check access from each network.
+
+With UFW active and a working tailnet SSH login, `./ubuntu/enable_ssh.sh --disable`
+applies the rules below and reports any additional SSH allowances for review.
+For recovery, `./ubuntu/enable_ssh.sh --enable` (or no arguments) restores the
+unrestricted TCP/22 UFW allow rule.
 
 Keep a working Tailscale SSH session (`ssh user@vps`) open while doing this, and run it **from**
 that session:
