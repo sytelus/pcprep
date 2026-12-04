@@ -26,24 +26,33 @@ set +a
 set -Eeuo pipefail
 umask 077
 unset -v vps_pat
+vps_pat=''
 
 stage='Starting Git setup'
 staged=''
+tty_state=''
+failure=''
+error_line=''
 begin() { stage=$1; printf '\n==> %s\n' "$stage"; }
-fail() { printf 'ERROR: %s\n' "$1" >&2; exit "${2:-1}"; }
+fail() { failure=$1; exit "${2:-1}"; }
 
-# Report unexpected failures once, at the calling step. Printing the command
-# or its arguments here could repeat the token in a diagnostic.
+# Let the EXIT trap report both command failures and exits that bypass ERR.
+# Printing the failed command or its arguments could repeat the token.
 on_error() {
-    local status=$1 line=$2
-    if (( BASH_SUBSHELL == 0 )); then
-        printf 'ERROR: %s failed (line %d, exit %d).\n' "$stage" "$line" "$status" >&2
-    fi
-    exit "$status"
+    error_line=$2
+    exit "$1"
 }
 cleanup() {
     local status=$?
     unset -v vps_pat
+    if (( status != 0 )); then
+        printf 'ERROR: %s failed (exit %d%s).%s\n' "$stage" "$status" \
+            "${error_line:+, line $error_line}" "${failure:+ $failure}" >&2
+    fi
+    if [[ -n $tty_state ]] && ! stty "$tty_state"; then
+        printf 'ERROR: Could not restore the original terminal settings.\n' >&2
+        if (( status == 0 )); then status=1; fi
+    fi
     if [[ -n $staged ]] && ! rm -f -- "$staged" "$staged.lock"; then
         printf 'ERROR: Could not remove temporary credentials. Check %s and %s.lock.\n' "$staged" "$staged" >&2
         if (( status == 0 )); then status=1; fi
@@ -52,9 +61,19 @@ cleanup() {
 }
 trap 'on_error "$?" "$LINENO"' ERR
 trap cleanup EXIT
-trap 'fail "Interrupted during: $stage" 130' INT
-trap 'fail "Terminated during: $stage" 143' TERM
-trap 'fail "Terminal disconnected during: $stage" 129' HUP
+trap 'fail "Interrupted." 130' INT
+trap 'fail "Terminated." 143' TERM
+trap 'fail "Terminal disconnected." 129' HUP
+
+# Read directly into the variable named by $2 so the terminal echoes the input once.
+read_visible() {
+    local prompt=$1
+    tty_state=$(stty -g)
+    stty echo
+    IFS= read -r -p "$prompt: " "$2" || fail "Input ended at the \"$prompt\" prompt."
+    stty "$tty_state"
+    tty_state=''
+}
 
 # A repo argument is optional. Accept a GitHub owner/repo slug so the test
 # always targets github.com, even if a full URL is mistakenly pasted.
@@ -75,12 +94,12 @@ cred_dir="$HOME/.config/git-vps"
 cred_file="$cred_dir/github-credentials"
 printf 'Setting up Git for Linux user %s.\n' "$linux_user"
 printf '%s\n' 'Setup will check Ubuntu packages, verify your GitHub token, and ask for your commit name and email.' \
-    'It will remove any old global GitHub HTTPS-to-SSH rewrites and configure Git for this user.'
-printf 'The token will be saved in %s (plaintext, readable by you and root).\n' "$cred_file"
+    'The token, name and email will be visible as you enter them.' \
+    'Setup will remove legacy GitHub HTTPS-to-SSH rewrites and save your global Git identity and GitHub credential helper.'
+printf 'The token will be saved in %s, replacing any credential already there.\n' "$cred_file"
+printf 'This file stores the token in plaintext and is readable by you and root.\n'
 if [[ -n $check_repo ]]; then
     printf 'Setup will test read access to %s before saving the credential.\n' "$check_repo"
-else
-    printf 'Repository read test skipped. To include it, run bash %q OWNER/REPO.\n' "$0"
 fi
 
 # A minimal Ubuntu image may lack Git or one of the verification tools. Use
@@ -97,9 +116,12 @@ find_missing_packages() {
 }
 find_missing_packages
 if (( ${#missing[@]} )); then
-    printf 'Refreshing Ubuntu package lists to install %s...\n' "${missing[*]}"
+    printf 'Missing packages: %s. Setup will use sudo to install them.\n' "${missing[*]}"
+    command -v sudo >/dev/null || fail "Ask an administrator to install ${missing[*]}, then rerun setup."
+    begin 'Refreshing Ubuntu package lists'
     sudo apt-get -o APT::Update::Error-Mode=any update
-    printf 'OK: Package lists refreshed. Installing %s...\n' "${missing[*]}"
+    printf 'OK: Package lists refreshed.\n'
+    begin "Installing Ubuntu packages (${missing[*]})"
     sudo apt-get install -y --no-install-recommends "${missing[@]}"
     find_missing_packages
     (( ${#missing[@]} == 0 )) || fail "Still missing after package installation: ${missing[*]}."
@@ -109,11 +131,12 @@ printf 'OK: Git, curl, Python, flock and CA certificates are available.\n'
 begin 'Reading the GitHub token'
 printf '%s\n' 'Use a fine-grained token with Only select repositories and Contents: Read and write.'
 printf '%s\n' 'Token form: https://github.com/settings/personal-access-tokens/new?name=OVH-VPS-Git&contents=write'
-IFS= read -r -p 'Paste GitHub token (visible in this terminal): ' vps_pat || fail 'Input ended while reading the GitHub token.'
+read_visible 'Paste GitHub token (visible in this terminal)' vps_pat
 # Reject classic tokens and accidental whitespace before making any request.
 # Avoid assuming a fixed token length, which GitHub may change.
 [[ $vps_pat == github_pat_?* && $vps_pat != *[[:space:][:cntrl:]]* ]] ||
     fail 'Expected a fine-grained personal access token beginning with github_pat_.'
+printf 'OK: Token format accepted.\n'
 
 # Ask GitHub which account owns the token. Bash sends it to curl over stdin,
 # so it stays out of the request URL, process arguments, and shell history. Disable
@@ -121,16 +144,15 @@ IFS= read -r -p 'Paste GitHub token (visible in this terminal): ' vps_pat || fai
 # GET /user requires no extra token permissions. A rejected token or failed
 # network request stops setup before an existing Git credential is replaced.
 begin 'Verifying the token with GitHub'
-if ! profile=$(printf 'Authorization: Bearer %s\n' "$vps_pat" |
+profile=$(printf 'Authorization: Bearer %s\n' "$vps_pat" |
     curl --disable --silent --show-error --fail --proto '=https' \
         --connect-timeout 10 --max-time 30 --header @- \
-        --header 'Accept: application/vnd.github+json' https://api.github.com/user); then
-    fail 'GitHub could not verify the token. Check its expiry and the VPS network connection.'
-fi
+        --header 'Accept: application/vnd.github+json' https://api.github.com/user) ||
+    fail 'GitHub could not verify the token. Check its expiry and the VPS network connection.' "$?"
 
 # Take the login and suggested display name from the authenticated response.
 # Only these public identity fields are displayed. A private email stays private.
-if ! identity=$(python3 -c '
+identity=$(python3 -c '
 import json, re, sys
 user = json.load(sys.stdin)
 login = user["login"]
@@ -138,9 +160,7 @@ if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", login):
     sys.exit("Invalid GitHub login in response")
 print(login)
 print(" ".join((user.get("name") or login).split()) or login)
-' <<< "$profile"); then
-    fail 'Could not read the GitHub account identity.'
-fi
+' <<< "$profile") || fail 'Could not read the GitHub account identity.' "$?"
 mapfile -t account <<< "$identity"
 github_login=${account[0]}
 printf 'OK: GitHub authenticated the token as %s.\n' "$github_login"
@@ -152,10 +172,11 @@ begin 'Reading the Git commit identity'
 default_name=$(git config --global --includes --default '' --get user.name)
 default_name=${default_name:-${account[1]}}
 default_email=$(git config --global --includes --default '' --get user.email)
-IFS= read -r -p "Commit author name [$default_name]: " author_name || fail 'Input ended while reading the commit author name.'
+printf 'Press Enter to accept a suggested value in brackets.\n'
+read_visible "Commit author name [$default_name]" author_name
 author_name=${author_name:-$default_name}
 printf '%s\n' 'Use a verified email or your exact noreply address from https://github.com/settings/emails.'
-IFS= read -r -p "Commit email${default_email:+ [$default_email]}: " author_email || fail 'Input ended while reading the commit email.'
+read_visible "Commit email${default_email:+ [$default_email]}" author_email
 author_email=${author_email:-$default_email}
 [[ $author_name =~ [^[:space:]] ]] || fail 'Please enter a commit author name.'
 [[ $author_email =~ ^[^[:space:]@]+@[^[:space:]@]+$ ]] || fail 'Please enter a valid commit email.'
@@ -190,13 +211,14 @@ if [[ -n $check_repo ]]; then
     check_url="https://github.com/${check_repo%.git}.git"
     # Git's helper shell expands VPS_GIT_CHECK_FILE when it opens the staged file.
     # shellcheck disable=SC2016
-    if ! VPS_GIT_CHECK_FILE="$staged" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    VPS_GIT_CHECK_FILE="$staged" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
         GIT_ASKPASS=/bin/false GIT_TERMINAL_PROMPT=0 GIT_TRACE_REDACT=1 \
         git -C / -c 'credential.helper=store --file "$VPS_GIT_CHECK_FILE"' \
-            ls-remote "$check_url" HEAD >/dev/null; then
-        fail 'Read test failed. Check the repo name, token repository selection and any required organization approval.'
-    fi
+            ls-remote "$check_url" HEAD >/dev/null ||
+        fail 'Check the repo name, token repository selection and any required organization approval.' "$?"
     printf 'OK: Git read test passed for %s.\n' "$check_repo"
+else
+    printf 'SKIPPED: Repository read test. To include it, run %q OWNER/REPO.\n' "$0"
 fi
 
 # Older setups sometimes rewrite every GitHub HTTPS URL to SSH. Remove only
@@ -207,8 +229,11 @@ for ssh_base in 'git@github.com:' 'ssh://git@github.com/'; do
     rewrite_key="url.$ssh_base.insteadOf"
     rewrite=$(git config --global --fixed-value --default '' --get "$rewrite_key" 'https://github.com/')
     if [[ -n $rewrite ]]; then
+        printf 'Removing the global rewrite from https://github.com/ to %s...\n' "$ssh_base"
         git config --global --fixed-value --unset-all "$rewrite_key" 'https://github.com/'
         printf 'OK: Removed the old global GitHub HTTPS-to-SSH rewrite for %s.\n' "$ssh_base"
+    else
+        printf 'OK: No global GitHub HTTPS rewrite to %s was present.\n' "$ssh_base"
     fi
 done
 
@@ -225,15 +250,19 @@ printf 'OK: Git resolves the sample GitHub URL over HTTPS.\n'
 # inherited helpers; the following entry selects this dedicated file.
 # useHttpPath=false lets one credential serve multiple repo paths. GitHub
 # still checks the selected repositories and permissions for every operation.
+write_global_setting() {
+    local operation=$1 key=$2 value=$3
+    git config --global "$operation" "$key" "$value" || fail "Could not write global Git setting $key." "$?"
+}
 begin 'Configuring the global GitHub HTTPS credential helper'
-git config --global --replace-all 'credential.https://github.com.helper' ''
-git config --global --add 'credential.https://github.com.helper' 'store --file ~/.config/git-vps/github-credentials'
-git config --global --replace-all 'credential.https://github.com.useHttpPath' false
-git config --global --replace-all 'credential.https://github.com.username' "$github_login"
+write_global_setting --replace-all 'credential.https://github.com.helper' ''
+write_global_setting --add 'credential.https://github.com.helper' 'store --file ~/.config/git-vps/github-credentials'
+write_global_setting --replace-all 'credential.https://github.com.useHttpPath' false
+write_global_setting --replace-all 'credential.https://github.com.username' "$github_login"
 printf 'OK: Configured the GitHub credential helper for %s.\n' "$github_login"
 begin 'Saving the global Git commit identity'
-git config --global --replace-all user.name "$author_name"
-git config --global --replace-all user.email "$author_email"
+write_global_setting --replace-all user.name "$author_name"
+write_global_setting --replace-all user.email "$author_email"
 saved_name=$(git -C / config --get user.name)
 saved_email=$(git -C / config --get user.email)
 [[ $saved_name == "$author_name" && $saved_email == "$author_email" ]] ||
@@ -256,14 +285,17 @@ matches_token() {
     done
     [[ $login == "$github_login" && $password == "$vps_pat" ]]
 }
-printf 'Checking that Git can retrieve the saved token without prompting...\n'
-if ! printf 'url=%s\n\n' "$sample_url" |
-    GIT_ASKPASS=/bin/false GIT_TERMINAL_PROMPT=0 git -C / credential fill | matches_token; then
-    fail "Saved $cred_file, but Git could not retrieve the expected credential. Check your Git credential helper settings."
+begin 'Checking that Git can retrieve the saved token without prompting'
+if ! GIT_ASKPASS=/bin/false GIT_TERMINAL_PROMPT=0 git -C / credential fill <<< "url=$sample_url" | matches_token; then
+    fill_status=${PIPESTATUS[0]}
+    if (( fill_status != 0 )); then
+        fail "Git could not retrieve the credential saved at $cred_file. Check your Git credential helper settings." "$fill_status"
+    fi
+    fail "Git returned a different credential from the one saved at $cred_file. Check your Git credential helper settings."
 fi
 unset -v vps_pat
 printf 'OK: Git retrieved the saved credential for %s.\n' "$github_login"
-printf '\nGit is ready for %s. Commit identity: %s <%s>\n' "$github_login" "$author_name" "$author_email"
+printf '\nGit setup complete for %s. Commit identity: %s <%s>\n' "$github_login" "$author_name" "$author_email"
 cat <<'USAGE'
 
 Use GitHub's HTTPS clone URL for private and public repos:
