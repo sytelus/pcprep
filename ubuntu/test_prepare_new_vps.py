@@ -40,14 +40,13 @@ exec "$@"
             '    print("vps_storage", os.environ["FIXTURE_USER"], file=calls)\n'
             'sys.exit(int(os.environ.get("STORAGE", 0)))\n')
         for name, status in (("add_vps_users", "USERS"), ("prepare_new_box", "BASE"),
-                             ("vps_tailscale_join", "JOIN"), ("vps_harden", "HARDEN"), ("vps_sec_check", "REPORT"),
-                             ("vps_setup_git", "GIT")):
+                             ("vps_harden", "HARDEN"), ("vps_sec_check", "REPORT"), ("vps_setup_git", "GIT")):
             (self.root / (name + ".sh")).write_text(
                 'echo "' + name + ' ${FIXTURE_USER:-tester}" >> "$CALLS"\n'
                 'echo "boot=$START_TAILSCALE_AT_BOOT offline=$NO_NET"\n'
                 'exit "${' + status + ':-0}"\n')
         self.order = ["add_vps_users root", "vps_storage root", "prepare_new_box tester", "apt update", "apt full-upgrade",
-                      "vps_tailscale_join tester", "vps_harden root", "vps_sec_check tester", "vps_setup_git tester"]
+                      "vps_harden root", "vps_sec_check tester", "vps_setup_git tester"]
 
     def stub(self, name, body):
         file = self.root / name
@@ -100,27 +99,25 @@ exec "$@"
                 self.assertEqual((code, calls), (status, expected), output)
                 self.assertNotIn("GitHub setup successful", output)
 
-    def test_tailscale_join_runs_before_hardening_and_its_failure_is_not_fatal(self):
-        code, output, calls = self.prepare(JOIN="1")
-        self.assertEqual((code, calls), (0, self.order), output)
-        self.assertIn("Hardening continues with direct SSH", output)
-        without_join = [c for c in self.order if not c.startswith("vps_tailscale_join")]
-        for option in ({"TAILSCALE_JOIN": "0"}, {"START_TAILSCALE_AT_BOOT": "0"}):
-            code, output, calls = self.prepare(**option)
-            self.assertEqual((code, calls), (0, without_join), output)
-            self.assertIn("Skipping the Tailscale join", output)
-
-    def test_after_a_join_a_public_ssh_rule_prompts_the_tailnet_only_switch(self):
-        self.stub("ufw", 'echo "Status: active"; echo "22/tcp                     ALLOW IN    Anywhere"')
-        code, output, _ = self.prepare()
-        self.assertEqual(code, 0, output)
-        self.assertIn("enable_ssh.sh --disable", output)
-        self.stub("ufw", 'echo "Status: active"; echo "22/tcp on tailscale0       ALLOW IN    Anywhere"')
-        code, output, _ = self.prepare()
-        self.assertNotIn("enable_ssh.sh --disable", output)
-        self.stub("ufw", 'echo "Status: active"; echo "22/tcp                     ALLOW IN    Anywhere"')
-        code, output, _ = self.prepare(JOIN="1")
-        self.assertNotIn("enable_ssh.sh --disable", output)
+    def test_manual_tailscale_steps_are_printed_last_for_what_remains(self):
+        public = 'echo "Status: active"; echo "22/tcp                     ALLOW IN    Anywhere"'
+        tailnet = 'echo "Status: active"; echo "22/tcp on tailscale0       ALLOW IN    Anywhere"'
+        for joined, ufw, wants in ((False, public, ("vps_tailscale_join.sh", "enable_ssh.sh --disable")),
+                                   (True, public, ("enable_ssh.sh --disable",)),
+                                   (True, tailnet, ())):
+            with self.subTest(joined=joined, ufw=ufw):
+                self.stub("tailscale", "exit 0" if joined else "exit 1")
+                self.stub("ufw", ufw)
+                code, output, calls = self.prepare()
+                self.assertEqual((code, calls), (0, self.order), output)
+                self.assertNotIn("vps_tailscale_join", " ".join(calls))
+                for step in ("vps_tailscale_join.sh", "enable_ssh.sh --disable"):
+                    if step in wants:
+                        self.assertGreater(output.index(step), output.index("GitHub setup successful"), output)
+                    else:
+                        self.assertNotIn(step, output)
+        code, output, _ = self.prepare(START_TAILSCALE_AT_BOOT="0")
+        self.assertNotIn("Manual steps to finish", output)
 
     def test_missing_shareable_key_leaves_admin_key_validation_to_hardening(self):
         code, output, calls = self.prepare(USERS="2", HARDEN="1")

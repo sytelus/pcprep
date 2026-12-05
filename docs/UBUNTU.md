@@ -112,30 +112,28 @@ Run these steps from the non-root account you use to administer the VPS.
    in that terminal. At the reminder, read `learnings/vps_setup.md` and press any key
    to continue. Setup creates `sy_agent`, `sy_dev` and `sy_deploy`, configures swap
    and persistent logs, runs the server package setup, and upgrades the installed packages.
-2. **Join your tailnet.** Setup runs `vps_tailscale_join.sh`: press Enter for the
-   default name and approve the login URL it prints. If the join fails, setup
-   continues with direct SSH; rerun the script later. `TAILSCALE_JOIN=0` skips this step.
-3. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
+2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
    with sudo. It inspects local ingress and selects Tailscale or direct SSH
    automatically. If it stages an access change, use a second SSH login to run
    the printed confirmation command within 10 minutes. The timer restores the previous
    SSH and firewall configuration if confirmation expires.
-4. **Review the security report**, which runs next in the original session.
+3. **Review the security report**, which runs next in the original session.
    Its findings remain visible in the final exit status even if Git setup succeeds.
-5. **Set up GitHub access for your Linux account.** The final step, `vps_setup_git.sh`,
+4. **Set up GitHub access for your Linux account.** The final step, `vps_setup_git.sh`,
    shows the token creation URL and waits for Enter. Select the repositories the VPS
    needs. Grant **Contents** read access for cloning and pulling, or read and write
    if it will push. Paste the token at the separate prompt. To repeat only this step,
    run `bash ubuntu/vps_setup_git.sh`. [GitHub token settings](https://github.com/settings/personal-access-tokens/new)
-6. **Close public SSH.** If the VPS joined your tailnet and UFW still allows
-   SSH from anywhere, setup ends by printing the next step. From a tailnet device,
-   log in again with `ssh <you>@<tailscale-name>` and run
-   `sudo bash ubuntu/enable_ssh.sh --disable`, then
-   `bash ubuntu/vps_sec_check.sh --only access`. This step is left to you
-   because it needs a working tailnet login first.
+5. **Join Tailscale and close public SSH, by hand.** Hardening runs while SSH is
+   still public, so it keeps direct access. At the end, setup prints whichever
+   steps remain: `bash ubuntu/vps_tailscale_join.sh` (approve the login URL), then,
+   from a new login over Tailscale (`ssh <you>@<tailscale-name>`),
+   `sudo bash ubuntu/enable_ssh.sh --disable` and
+   `bash ubuntu/vps_sec_check.sh --only access`. Keep the original session open
+   until the tailnet login works.
 
-An offline run defers the package upgrade, the Tailscale join and all three
-finishing scripts. Rerun `NO_NET=0 bash ubuntu/prepare_new_vps.sh` when connected.
+An offline run defers the package upgrade and all three finishing scripts. Rerun
+`NO_NET=0 bash ubuntu/prepare_new_vps.sh` when connected.
 
 Optional afterwards: `sudo pro attach <token>` for Ubuntu Pro security fixes to
 universe packages such as Cockpit (free for personal use), `sudo passwd <you>`
@@ -204,8 +202,8 @@ internet in.
 
 ### Join the VPS to Tailscale
 
-Boot startup runs the daemon. `prepare_new_vps.sh` runs the join for you. To
-enroll or rename the VPS later, run `bash ubuntu/vps_tailscale_join.sh` as your regular user. Press Enter to use the machine's short hostname, or enter a
+Boot startup runs the daemon. `prepare_new_vps.sh` prints this step at the end. To
+enroll or rename the VPS, run `bash ubuntu/vps_tailscale_join.sh` as your regular user. Press Enter to use the machine's short hostname, or enter a
 different name. On first login, open the URL that Tailscale prints. On reruns, the
 script keeps the profile's other settings. It prints the assigned name and IPs.
 
