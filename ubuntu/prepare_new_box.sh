@@ -136,6 +136,7 @@ start_run_audit() {
     printf 'config.INSTALL_CUDA=%s\n' "$INSTALL_CUDA"
     printf 'config.INSTALL_AZURE_CLI=%s\n' "$INSTALL_AZURE_CLI"
     printf 'config.INSTALL_WORKSTATION_PACKAGES=%s\n' "$INSTALL_WORKSTATION_PACKAGES"
+    printf 'config.INSTALL_SERVER_PACKAGES=%s\n' "$INSTALL_SERVER_PACKAGES"
     printf 'config.START_TAILSCALE_AT_BOOT=%s\n' "$START_TAILSCALE_AT_BOOT"
     printf 'config.CUDA_VERSION=%s\n' "$CUDA_VERSION"
     printf 'config.INSTALL_PYTORCH=%s\n' "$INSTALL_PYTORCH"
@@ -512,6 +513,12 @@ fi
 bash gitconfig.sh
 bash min_system.sh
 bash install_tailscale.sh --boot "$START_TAILSCALE_AT_BOOT"
+bash install_mise.sh
+if bool_is_true "$INSTALL_SERVER_PACKAGES"; then
+    bash install_server_tools.sh
+else
+    echo "Skipping cloudflared, Caddy, Cockpit and etckeeper (INSTALL_SERVER_PACKAGES=$INSTALL_SERVER_PACKAGES)."
+fi
 
 if [ "$IS_WSL" = "1" ]; then
     configure_wsl_git
@@ -543,11 +550,12 @@ fi
 bash extra_install.sh
 
 if [[ $NO_NET != 0 ]]; then
-    echo "Offline setup: Ubuntu and Tailscale automatic updates were not verified. Rerun online to check them."
+    echo "Offline setup: Ubuntu, Tailscale and vendor-repository automatic updates were not verified. Rerun online to check them."
 elif [[ ! -d /run/systemd/system ]]; then
     echo "No running systemd: Ubuntu and Tailscale automatic update timers could not be verified."
 else
-    /usr/bin/python3 -I "$SCRIPT_DIR/verify_security_updates.py" --tailscale-policy "$SCRIPT_DIR/52pcprep-tailscale-updates"
+    /usr/bin/python3 -I "$SCRIPT_DIR/verify_security_updates.py" --tailscale-policy "$SCRIPT_DIR/52pcprep-tailscale-updates" \
+        --app-policy "$SCRIPT_DIR/53pcprep-app-updates"
 fi
 
 bash install_miniconda.sh

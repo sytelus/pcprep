@@ -313,6 +313,22 @@ class RemoteAccess(SecCheck):
         crit, _ = self.run_access()
         self.assertTrue(any(m.startswith("no account can log in over SSH with a key and then use sudo") for m in crit), crit)
 
+    def test_listeners_firewalled_or_on_loopback_are_not_issues(self):
+        self.stub("ss", 'case "$*" in *-tulpn*) cat "$FIXTURE/ss.txt";; esac')
+        (self.root / "ss.txt").write_text(
+            'tcp LISTEN 0 4096 127.0.0.1:20241 0.0.0.0:* users:(("cloudflared",pid=7,fd=3))\n'
+            'tcp LISTEN 0 4096 *:9090 *:* users:(("systemd",pid=1,fd=40))\n'
+            'tcp LISTEN 0 4096 0.0.0.0:80 0.0.0.0:* users:(("caddy",pid=8,fd=4))\n'
+            'tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=9,fd=3))\n')
+        self.stub("systemctl", 'test "$1" = list-sockets && echo "[::]:9090 cockpit.socket cockpit.service"; true')
+        self.ufw("22/tcp on tailscale0       ALLOW IN    Anywhere", "80/tcp                     ALLOW IN    Anywhere")
+        self.bash("CUR_ID=network; check_network", env_extra={"PATH": self.path})
+        warn, info = self.findings("WARN"), self.findings("INFO")
+        self.assertEqual([m for m in warn if "listens on" in m],
+                         ["caddy listens on 0.0.0.0:80 and the firewall lets internet traffic reach it — bind it to 127.0.0.1 or close the port"])
+        self.assertTrue(any(m.startswith("cockpit.socket (socket-activated) listens on *:9090: the firewall blocks it") for m in info), info)
+        self.assertFalse(any("cloudflared" in m or "sshd" in m for m in warn + info), warn + info)
+
     def test_ufw_rule_parsing(self):
         cases = [
             (["22/tcp ALLOW IN Anywhere"], "22", "any - 0 allow"),

@@ -6,6 +6,9 @@ export START_TAILSCALE_AT_BOOT=${START_TAILSCALE_AT_BOOT:-0}
 # Desktop, media and hardware packages that a server does not need and that add
 # attack surface. prepare_new_vps.sh sets this to 0.
 export INSTALL_WORKSTATION_PACKAGES=${INSTALL_WORKSTATION_PACKAGES:-1}
+# cloudflared, Caddy, Cockpit, sysstat collection and etckeeper (install_server_tools.sh).
+# prepare_new_vps.sh sets this to 1.
+export INSTALL_SERVER_PACKAGES=${INSTALL_SERVER_PACKAGES:-0}
 
 bool_is_true() {
     case "${1:-0}" in

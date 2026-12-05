@@ -115,6 +115,25 @@ class SecurityUpdatesTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Whitelist"):
             check()
 
+    def test_app_policy_checks_each_installed_vendor_package(self):
+        index = SimpleNamespace(origin="cloudflared", site="pkg.cloudflare.com")
+        candidate = SimpleNamespace(ver_str="2026.1", file_list=[(index, 0)])
+        self.apt.DepCache.return_value.get_candidate_ver.return_value = candidate
+        self.apt.Cache.return_value.__contains__ = lambda _, name: name == "cloudflared"
+        self.apt.Cache.return_value.__getitem__ = lambda _, name: SimpleNamespace(current_ver="1", selected_state=0)
+        self.apt.Configuration.return_value.keys.return_value = []
+        policy = verify.runpy.run_path.return_value
+        policy["is_pkgname_in_blacklist"] = Mock(return_value=False)
+        policy["is_pkgname_in_whitelist"] = Mock(return_value=True)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            verify.main(app_policy="53pcprep-app-updates")
+        self.assertIn("cloudflared 2026.1 is eligible for unattended upgrades from pkg.cloudflare.com", out.getvalue())
+        self.assertIn("The mise update rule is ready", out.getvalue())
+        index.origin = "someone-else"  # same host, different repository
+        with self.assertRaisesRegex(SystemExit, "No eligible cloudflared APT candidate from pkg.cloudflare.com"):
+            verify.main(app_policy="53pcprep-app-updates")
+
     def test_a_failed_timer_index_refresh_or_simulation_fails_the_check(self):
         for position in range(8):
             with self.subTest(position=position):

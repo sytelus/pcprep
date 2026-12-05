@@ -392,6 +392,7 @@ run_audit_failure_fixture() (
   INSTALL_CUDA=0
   INSTALL_AZURE_CLI=0
   INSTALL_WORKSTATION_PACKAGES=1
+  INSTALL_SERVER_PACKAGES=0
   START_TAILSCALE_AT_BOOT=0
   CUDA_VERSION=13.2
   INSTALL_PYTORCH=1
@@ -427,6 +428,7 @@ audit_log=${audit_logs[0]}
 grep -Fqx 'event=run_started' "$audit_log"
 grep -Fqx 'config.INSTALL_AZURE_CLI=0' "$audit_log"
 grep -Fqx 'config.INSTALL_WORKSTATION_PACKAGES=1' "$audit_log"
+grep -Fqx 'config.INSTALL_SERVER_PACKAGES=0' "$audit_log"
 grep -Fqx 'config.START_TAILSCALE_AT_BOOT=0' "$audit_log"
 grep -Fqx 'isolated-audit-test-marker' "$audit_log"
 grep -Fqx 'event=run_finished' "$audit_log"

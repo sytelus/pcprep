@@ -1,0 +1,8 @@
+// Managed by pcprep. Permit unattended upgrades from the signed vendor
+// repositories that pcprep adds. Each pattern matches only its vendor's site and
+// Release "Origin", so another repository on the same host is not included.
+Unattended-Upgrade::Origins-Pattern {
+    "site=mise.jdx.dev,origin=mise repository";
+    "site=pkg.cloudflare.com,origin=cloudflared";
+    "site=dl.cloudsmith.io,origin=cloudsmith/caddy/stable";
+};

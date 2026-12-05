@@ -739,10 +739,19 @@ check_procs() {
 # Host part of an ss address (strip port, brackets and %iface).
 ss_host() { local a=${1%:*}; a=${a#[}; a=${a%]}; echo "${a%%\%*}"; }
 
+# The systemd socket unit listening on TCP port $1 (for listeners ss shows as "systemd").
+socket_unit() {
+    systemctl list-sockets --no-legend --all 2>/dev/null | awk -v p="$1" '$1 ~ (":" p "$") { print $2; exit }'
+}
+
 check_network() {
     local listeners found=0
     listeners=$(try "listing sockets (ss)" ss -H -tulpn) || return 0
     local ssh_ports; ssh_ports=" $(sshd_value port | tr '\n' ' ') "
+    # Whether ufw keeps a port off the internet decides how much an open listener matters.
+    # Tailscale accepts tailnet traffic before ufw sees it, so tailnet devices reach it either way.
+    ensure_exposure
+    local fw; read -r fw _ < "$WORK/exposure"
     local netid state rq sq local peer proc host port pname
     { printf 'PROTO\tADDRESS\tPROCESS\tEXPOSURE\n'
       while read -r netid state rq sq local peer proc; do
@@ -757,7 +766,16 @@ check_network() {
           if [[ $exposure == all-interfaces && $netid == tcp ]]; then
               if [[ $ssh_ports == *" $port "* && ( $pname == sshd || $pname == systemd ) ]]; then :
               elif [[ $pname == tailscaled ]]; then :
-              else warn "$pname listens on $local (all interfaces) — bind it to 127.0.0.1 or make sure the firewall blocks it"; found=1; fi
+              else
+                  local who=$pname unit pub=any
+                  [[ $pname == systemd ]] && unit=$(socket_unit "$port") && [[ -n $unit ]] && who="$unit (socket-activated)"
+                  [[ $fw == active ]] && read -r pub _ < <(ufw_ssh_rules "$port" < "$WORK/ufw.status")
+                  if [[ $pub == none ]]; then
+                      info "$who listens on $local: the firewall blocks it from the internet, and your tailnet devices can reach it"
+                  else
+                      warn "$who listens on $local and the firewall lets internet traffic reach it — bind it to 127.0.0.1 or close the port"; found=1
+                  fi
+              fi
           fi
           printf '%s\t%s\t%s\t%s\n' "$netid" "$local" "${pname:-?}" "$exposure"
       done <<< "$listeners" | sort -u

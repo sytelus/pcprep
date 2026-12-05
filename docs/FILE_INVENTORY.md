@@ -116,6 +116,7 @@ and tmux configuration. Security-sensitive global defaults are called out in
 ```text
 ubuntu/anaconda.sh
 ubuntu/apex.sh
+ubuntu/apt_vendor_repo.sh
 ubuntu/azmount.sh
 ubuntu/azmount.yaml
 ubuntu/azunmount.sh
@@ -146,9 +147,11 @@ ubuntu/install_flash_attn.sh
 ubuntu/install_fzf.sh
 ubuntu/install_gpg_key.sh
 ubuntu/install_miniconda.sh
+ubuntu/install_mise.sh
 ubuntu/install_nccl.sh
 ubuntu/install_nvidia_drivers.sh
 ubuntu/install_rust.sh
+ubuntu/install_server_tools.sh
 ubuntu/install_tailscale.py
 ubuntu/install_transformerengine.sh
 ubuntu/kill_vscode_srv.sh

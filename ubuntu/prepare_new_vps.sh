@@ -8,6 +8,7 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export INSTALL_CUDA=0 INSTALL_PYTORCH=0 INSTALL_AZURE_CLI=0 INSTALL_WORKSTATION_PACKAGES=0
 export START_TAILSCALE_AT_BOOT=${START_TAILSCALE_AT_BOOT:-1}
+export INSTALL_SERVER_PACKAGES=${INSTALL_SERVER_PACKAGES:-1}
 # shellcheck source=ubuntu/bootstrap_options.sh
 source "$script_dir/bootstrap_options.sh"
 if [[ $(id -u) == 0 ]]; then

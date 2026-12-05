@@ -32,6 +32,8 @@ cp_dotfiles.sh      shell, SSH, editor and agent settings
 gitconfig.sh        Git identity and defaults
 min_system.sh       core packages and build tools
 install_tailscale.sh  Tailscale update policy and boot startup
+install_mise.sh     mise from its signed APT repository
+install_server_tools.sh  cloudflared, Caddy, Cockpit, sysstat and etckeeper (servers only)
 (CUDA or WSL extras, when they apply)
 extra_install.sh    everyday command-line tools
                     a check that automatic security updates work
@@ -47,6 +49,7 @@ install_miniconda.sh, then Python packages, Node.js, Codex and Claude Code
 | `INSTALL_AZURE_CLI` | `0` | `1` installs Azure CLI and AzCopy |
 | `INSTALL_WORKSTATION_PACKAGES` | `1` | Desktop, media and hardware packages a server doesn't need, such as X11 libraries, `ffmpeg`, `nmap`, FUSE filesystems, sensors and fonts |
 | `START_TAILSCALE_AT_BOOT` | `0` (VPS `1`) | `1` installs the stable APT package if needed and enables and starts `tailscaled`. `0` skips a fresh install and disables boot startup for an installed APT client. A running connection stays up. |
+| `INSTALL_SERVER_PACKAGES` | `0` (VPS `1`) | `1` installs cloudflared, Caddy, Cockpit, sysstat history collection and etckeeper. See [Server tools](#server-tools). |
 | `INSTALL_FUN_PACKAGES` | `0` | Novelties such as `cowsay` and `cmatrix` |
 | `NO_NET` | detected | `1` takes the offline path |
 
@@ -123,6 +126,31 @@ Run these steps from the non-root account you use to administer the VPS.
 
 An offline run defers the package upgrade and all three finishing scripts. Rerun
 `NO_NET=0 bash ubuntu/prepare_new_vps.sh` when connected.
+
+### Server tools
+
+With `INSTALL_SERVER_PACKAGES=1` (the VPS default), `install_server_tools.sh` installs:
+
+| Tool | Source | Updates | Notes |
+|---|---|---|---|
+| `cloudflared` | Cloudflare's APT repository | unattended-upgrades | Installed only. Create a tunnel in the Cloudflare dashboard, then run `sudo cloudflared service install <token>`. Its metrics port binds to `127.0.0.1`. |
+| `caddy` | Caddy's APT repository (Ubuntu's package is years old) | unattended-upgrades | Serves its welcome page on port 80 until you edit `/etc/caddy/Caddyfile`. Bind sites to `127.0.0.1` behind cloudflared. |
+| `cockpit` | Ubuntu archive, no recommended extras | Ubuntu security updates | Browser admin console at `https://<server>:9090` from a tailnet device. It needs an account password. NetworkManager and udisks2 are left out because they conflict with the VPS's networking and hardening. |
+| `sysstat` | Ubuntu archive | Ubuntu security updates | History collection is turned on. View it with `sar`. |
+| `etckeeper` | Ubuntu archive | Ubuntu security updates | `/etc` becomes a root-only Git repository, committed around every APT run and daily. Use `sudo git -C /etc log -p`. |
+
+`install_mise.sh` installs [mise](https://mise.jdx.dev) on every machine, and
+`.bashrc` activates it. Vendor repositories are added only after the downloaded
+signing key matches a pinned fingerprint. An existing entry for the same
+repository is left alone. Before installing, each package's candidate must come
+from the repository that later updates it. `53pcprep-app-updates` lets
+unattended-upgrades update mise, cloudflared and Caddy. The setup's update check
+confirms each one is eligible.
+
+UFW blocks Caddy and Cockpit from the internet. Tailscale accepts tailnet traffic
+before UFW, so every device on your tailnet can reach them. `vps_sec_check.sh`
+reports such listeners as information. It warns only when the firewall lets the
+internet in.
 
 ### Join the VPS to Tailscale
 

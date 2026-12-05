@@ -327,3 +327,9 @@ if [ "${IS_CONTAINER:-false}" = false ]; then
 # <<< conda initialize <<<
   :
 fi
+
+# mise (install_mise.sh): switch tool versions per project from mise.toml or
+# .tool-versions. Activated last so a project's pinned tools take precedence.
+if command -v mise >/dev/null 2>&1; then
+    eval "$(mise activate bash)"
+fi
