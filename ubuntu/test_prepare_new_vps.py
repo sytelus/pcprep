@@ -34,13 +34,18 @@ export FIXTURE_USER=root
 exec "$@"
 """)
         self.stub("apt-get", 'echo "apt ${!#}" >> "$CALLS"')
+        (self.root / "vps_storage.py").write_text(
+            'import os, sys\n'
+            'with open(os.environ["CALLS"], "a") as calls:\n'
+            '    print("vps_storage", os.environ["FIXTURE_USER"], file=calls)\n'
+            'sys.exit(int(os.environ.get("STORAGE", 0)))\n')
         for name, status in (("add_vps_users", "USERS"), ("prepare_new_box", "BASE"),
                              ("vps_harden", "HARDEN"), ("vps_sec_check", "REPORT"), ("vps_setup_git", "GIT")):
             (self.root / (name + ".sh")).write_text(
                 'echo "' + name + ' ${FIXTURE_USER:-tester}" >> "$CALLS"\n'
                 'echo "boot=$START_TAILSCALE_AT_BOOT offline=$NO_NET"\n'
                 'exit "${' + status + ':-0}"\n')
-        self.order = ["add_vps_users root", "prepare_new_box tester", "apt update", "apt full-upgrade",
+        self.order = ["add_vps_users root", "vps_storage root", "prepare_new_box tester", "apt update", "apt full-upgrade",
                       "vps_harden root", "vps_sec_check tester", "vps_setup_git tester"]
 
     def stub(self, name, body):
@@ -64,7 +69,8 @@ exec "$@"
                 self.assertIn("GitHub setup successful", output)
 
     def test_fatal_failures_stop_at_the_failed_step(self):
-        for option, status, expected in (("HARDEN", 1, self.order[:-2]), ("REPORT", 64, self.order[:-1]),
+        for option, status, expected in (("STORAGE", 5, self.order[:2]), ("HARDEN", 1, self.order[:-2]),
+                                          ("REPORT", 64, self.order[:-1]),
                                           ("GIT", 5, self.order)):
             with self.subTest(option=option):
                 code, output, calls = self.prepare(**{option: str(status)})
@@ -79,7 +85,7 @@ exec "$@"
     def test_offline_run_respects_vps_boot_default_and_override(self):
         for options, expected in (({}, "1"), ({"START_TAILSCALE_AT_BOOT": "0"}, "0")):
             code, output, calls = self.prepare(NO_NET="1", **options)
-            self.assertEqual((code, calls), (0, self.order[:2]), output)
+            self.assertEqual((code, calls), (0, self.order[:3]), output)
             self.assertIn(f"boot={expected} offline=1", output)
             self.assertIn("Rerun online", output)
 
@@ -87,7 +93,7 @@ exec "$@"
         for name in ("curl", "nc", "git"):
             self.stub(name, "exit 1")
         code, output, calls = self.prepare("y\n", NO_NET="")
-        self.assertEqual((code, calls), (0, self.order[:2]), output)
+        self.assertEqual((code, calls), (0, self.order[:3]), output)
         self.assertIn("boot=1 offline=1", output)
         code, _, calls = self.prepare("n\n", NO_NET="")
         self.assertEqual((code, calls), (1, []))

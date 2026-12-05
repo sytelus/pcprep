@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Prepare an Ubuntu VPS for web hosting and agent development. Run as your
 # regular user. This skips CUDA, PyTorch, Azure tools and workstation-only
-# packages, adds the sy_agent, sy_dev and sy_deploy accounts first, starts
-# Tailscale at boot by default, and upgrades installed packages. An online run
-# finishes with hardening, a security report, and interactive GitHub setup.
+# packages, adds the sy_agent, sy_dev and sy_deploy accounts, sizes swap and the
+# persistent journal, starts Tailscale at boot by default, and upgrades packages.
+# An online run finishes with hardening, a security report, and interactive GitHub setup.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export INSTALL_CUDA=0 INSTALL_PYTORCH=0 INSTALL_AZURE_CLI=0 INSTALL_WORKSTATION_PACKAGES=0
@@ -24,6 +24,14 @@ fi
 users_status=0
 sudo bash -- "$script_dir/add_vps_users.sh" || users_status=$?
 (( users_status == 0 || users_status == 2 )) || exit "$users_status"
+
+# Swap can help during package installation. Local storage setup also works offline.
+echo "Checking RAM, free disk space, existing swap, and the persistent journal before package setup."
+sudo python3 -B -u "$script_dir/vps_storage.py" || {
+    storage_status=$?
+    printf 'Storage setup failed (exit %d). Review the reported step before rerunning.\n' "$storage_status" >&2
+    exit "$storage_status"
+}
 bash -- "$script_dir/prepare_new_box.sh" "$@"
 
 if (( users_status == 2 )); then
@@ -39,7 +47,7 @@ EOF
 fi
 
 if [[ $NO_NET != 0 ]]; then
-    printf 'Offline base setup finished. Rerun online to upgrade packages, harden the VPS, run the security report, and configure GitHub:\n  NO_NET=0 bash %q\n' "$script_dir/prepare_new_vps.sh"
+    printf 'Offline base and VPS storage setup finished. Rerun online to upgrade packages, harden the VPS, run the security report, and configure GitHub:\n  NO_NET=0 bash %q\n' "$script_dir/prepare_new_vps.sh"
     exit 0
 fi
 
@@ -86,7 +94,7 @@ bash -- "$script_dir/vps_setup_git.sh" || {
     printf 'GitHub setup failed (exit %d). To retry as your regular user, run:\n  bash %q\n' "$git_status" "$script_dir/vps_setup_git.sh" >&2
     exit "$git_status"
 }
-printf 'VPS setup stages finished. Hardening exit %d, security report exit %d, GitHub setup successful.\n' "$harden_status" "$report_status"
+printf 'VPS setup stages finished. Storage checked, hardening exit %d, security report exit %d, GitHub setup successful.\n' "$harden_status" "$report_status"
 if [[ -e /run/pcprep-vps-pending ]]; then
     echo "SSH confirmation is still pending. Keep this session open until you confirm access from a second login." >&2
 fi

@@ -109,8 +109,8 @@ checked against a SHA-256, so a different Miniconda or Zellij version also needs
 Run these steps from the non-root account you use to administer the VPS.
 
 1. **Log in with an SSH key** as your regular admin user and run `bash ubuntu/prepare_new_vps.sh`
-   in that terminal. It creates `sy_agent`, `sy_dev` and `sy_deploy`, runs the server
-   package setup, and upgrades the installed packages.
+   in that terminal. It creates `sy_agent`, `sy_dev` and `sy_deploy`, configures swap
+   and persistent logs, runs the server package setup, and upgrades the installed packages.
 2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
    with sudo. It inspects local ingress and selects Tailscale or direct SSH
    automatically. If it stages an access change, use a second SSH login to run
@@ -126,6 +126,41 @@ Run these steps from the non-root account you use to administer the VPS.
 
 An offline run defers the package upgrade and all three finishing scripts. Rerun
 `NO_NET=0 bash ubuntu/prepare_new_vps.sh` when connected.
+
+### How much disk space does VPS preparation use for swap and logs?
+
+Both online and offline preparation run `ubuntu/vps_storage.py` before package
+installation. The helper prints total and currently available RAM, the capacity
+and available space on each relevant filesystem, and the swap and journal
+settings and usage before and after the change. All sizes use binary units
+(1 GiB = 1,024 MiB).
+
+| Resource | Calculation for a new allocation | Reason |
+|---|---|---|
+| Swap file | Take the smallest of total physical RAM, 2 GiB, and 10% of the space currently available on the filesystem holding `/var/lib/pcprep/swapfile`. Round down to a whole MiB. | Swap provides a cushion during memory spikes. The disk limit preserves space for updates and application data, even on a nearly full VPS. Available RAM is reported for context because it fluctuates with the current workload. |
+| Persistent system journal | Set `SystemMaxUse` to the smaller of 2% of the **total capacity** of the filesystem holding `/var/log/journal` and 1 GiB, rounded down to a byte. The 2% limit wins even below the preferred 256 MiB. | Total capacity gives logs a stable budget. Journald grows into that budget and also respects its existing `SystemKeepFree` setting. |
+
+For example, on an 8 GiB VPS with both paths on a 25 GiB filesystem and 6 GiB
+free, swap gets **614 MiB** and the journal cap is **512 MiB**. A separate
+`/var/log` mount uses its own capacity for the journal calculation.
+
+Preparation preserves existing active swaps and swap entries in `/etc/fstab`
+or systemd, including intentionally inactive ones. An unconfigured `/swapfile`
+or `/swap.img` triggers a message to review it before allocating more disk space.
+When creating swap, preparation writes a private file, activates it, enables
+`var-lib-pcprep-swapfile.swap` at boot,
+and verifies kernel activation and boot enablement. Reruns keep the file's size
+as free disk space changes. The kernel uses a page of the file for its swap header.
+On Btrfs, preparation uses a dedicated swap subvolume so parent snapshots continue
+to work. [Btrfs swap file requirements](https://btrfs.readthedocs.io/en/latest/Swapfile.html)
+
+The helper writes `Storage=persistent` and the cap to
+`/etc/systemd/journald.conf.d/99-pcprep-vps-storage.conf`, checks the merged
+configuration, and flushes the journal to persistent storage. Reruns recalculate
+the cap if the filesystem has grown or shrunk. The printed journal footprint
+can temporarily exceed the cap while active journal files await rotation.
+The cap applies to journald's own files. Application log files have their own
+retention settings. [systemd journal limits](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html#SystemMaxUse=)
 
 ### Server tools
 
