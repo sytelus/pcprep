@@ -205,6 +205,35 @@ It tests the site through Cloudflare and checks that the listed ports on the
 server itself are closed. A site behind a login may answer with a redirect to
 its sign-in page.
 
+### Check for break-ins and vulnerabilities
+
+Run this on the VPS as your regular user. It asks for sudo, changes nothing,
+and takes about half a minute:
+
+```bash
+ubuntu/vps_sec_check.sh --since 2026-11-24
+```
+
+**Part A** looks for signs of a break-in: logins and failed attempts, new
+accounts and sudo rights, SSH keys, cron/systemd/PAM persistence, odd
+processes and connections, unknown SUID programs, package files that no longer
+match their checksums, and the auditd trail. **Part B** lists what needs fixing:
+pending security updates, reboots, automatic updates, the SSH config, firewall
+and Tailscale, sysctls, file permissions and passwordless sudo.
+
+A summary at the end lists every CRITICAL item, every check that could not
+run, and the warnings. The exit code is 0 when clean, 1 for warnings, 2 for
+anything critical and 3 when a check could not finish.
+
+- Without `--since` it looks back 30 days.
+- Logins from a network it doesn't know are flagged, so mark the networks you
+  log in from as yours. The summary prints the line to add to
+  `~/.config/vps_sec_check/trusted_networks`; `--trust <CIDR>` works for one
+  run. Tailscale addresses and the network of your current session are always
+  trusted.
+- `--quick` skips the package checksum scan, `--only logins,keys` runs some
+  checks (`--list` names them), and `--verbose` shows every detail line.
+
 ## Dotfiles and shell helpers
 
 `cp_dotfiles.sh` copies shell, SSH, editor, terminal, Codex and Claude settings,
