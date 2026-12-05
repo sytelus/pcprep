@@ -101,20 +101,20 @@ ufw allow 60000:61000/udp"""
             command = m.enter_context(patch.object(access, "run", side_effect=lambda *a, **kw: responses[a]))
             m.enter_context(patch.object(access, "validate"))
             m.enter_context(patch.object(access, "check_listeners"))
-            m.enter_context(patch.object(access, "provider_users", return_value=["ubuntu"]))
-            disable = m.enter_context(patch.object(access, "disable_provider_users"))
+            m.enter_context(patch.object(access, "provider_users", return_value=(["ubuntu"], [])))
+            disable = m.enter_context(patch.object(access, "disable_provider_users", return_value="Verified ubuntu."))
             for mode in ("preserve", "direct"):
                 with self.subTest(mode=mode), patch.dict(os.environ, SSH_ACCESS_MODE=mode):
                     command.reset_mock()
                     access.stage(folder, "shitals")
-                    self.assertEqual(list(folder.iterdir()), [drop])
-                    disable.assert_called_with(["ubuntu"])
+                    self.assertEqual(set(folder.iterdir()), {drop, folder / "access-result.txt"})
+                    disable.assert_called_with(["ubuntu"], folder)
                     if mode == "preserve":
                         command.assert_called_once_with("sshd", "-T", capture=True)
 
     def test_access_modes_refuse_inactive_openssh_and_unmanaged_port_changes(self):
         with patch.dict(os.environ, clear=True):
-            self.assertEqual(access.access_mode(), "preserve")
+            self.assertEqual(access.access_mode(), "auto")
             os.environ["SSH_ACCESS_MODE"] = "typo"
             with self.assertRaisesRegex(ValueError, "SSH_ACCESS_MODE"):
                 access.access_mode()
@@ -152,7 +152,7 @@ ufw allow 60000:61000/udp"""
                 for attr in ("validate", "reload_ssh", "check_listeners", "active"):
                     mocks.enter_context(patch.object(access, attr, return_value=True))
                 mocks.enter_context(patch.object(access, "approved_users", return_value=["admin"]))
-                mocks.enter_context(patch.object(access, "provider_users", return_value=[]))
+                mocks.enter_context(patch.object(access, "provider_users", return_value=([], [])))
                 statuses = iter(["Status: inactive", "Status: active\nDefault: reject (incoming), deny (outgoing)"])
                 calls = []
 
@@ -198,8 +198,9 @@ ufw allow 60000:61000/udp"""
             for attr in ("active", "validate", "reload_ssh", "check_listeners", "fresh_ssh_session"):
                 mocks.enter_context(patch.object(access, attr, return_value=True))
             mocks.enter_context(patch.object(access, "approved_users", return_value=["admin"]))
-            mocks.enter_context(patch.object(access, "provider_users", return_value=[]))
+            mocks.enter_context(patch.object(access, "provider_users", return_value=([], [])))
             command = mocks.enter_context(patch.object(access, "run", return_value="port 22\nallowusers admin"))
+            access.validate.side_effect = [ValueError("needs key-only login"), None]
             access.stage(backup, "admin")
             state = json.loads((backup / "access.json").read_text())
             self.assertEqual(state["mode"], "tailscale")
@@ -246,14 +247,95 @@ Match Group admins"""
             accounts = {"ubuntu": 1000, "admin": 1001, "syslog": 104}
             m.enter_context(patch.object(access, "local_user", side_effect=lambda name: (
                 type("Entry", (), {"pw_uid": accounts[name]}) if name in accounts else None)))
-            self.assertEqual(access.provider_users(["admin"]), ["ubuntu"])
-            self.assertEqual(access.provider_users(["ubuntu"]), ["admin"])
+            self.assertEqual(access.provider_users(["admin"]), (["ubuntu"], []))
+            self.assertEqual(access.provider_users(["ubuntu"]), ([], ["admin"]))
 
     def test_disabling_locks_and_expires_without_deleting(self):
-        with patch.object(access, "run") as command:
-            access.disable_provider_users(["ubuntu"])
-        command.assert_called_once_with("usermod", "--lock", "--expiredate", "1",
-                                        "--shell", "/usr/sbin/nologin", "ubuntu")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(access, "run", return_value="ubuntu:!:1:0:99999:7:::") as command, \
+             patch.object(access.pwd, "getpwnam", return_value=SimpleNamespace(pw_shell="/bin/zsh")):
+            folder = Path(tmp)
+            self.assertIn("No provider", access.disable_provider_users(["other"], folder))
+            command.assert_not_called()
+            self.assertIn("Disabled", access.disable_provider_users(["ubuntu", "other"], folder))
+            command.assert_called_with("usermod", "--expiredate", "1", "--shell", "/usr/sbin/nologin", "ubuntu")
+            self.assertEqual((folder / "ubuntu-restore.txt").read_text(),
+                             "sudo usermod --expiredate '' --shell /bin/zsh ubuntu\n")
+
+    def test_auto_firewall_bootstrap_preserves_tailnet_route_and_rejects_unknown_route(self):
+        with patch.object(access, "ufw_policy", return_value=(False, "deny")), patch.object(access, "run", return_value=""):
+            _, _, adds, cleanup = access.direct_firewall_plan("22", "2222", "tailnet")
+            self.assertEqual(cleanup, [adds[0][:-2]])
+            self.assertEqual([row[0:4] for row in adds], [["allow", "in", "on", "tailscale0"]] * 2)
+            with self.assertRaisesRegex(ValueError, "login route is unknown"):
+                access.direct_firewall_plan("22", "22", "unknown")
+            self.assertEqual(access.direct_firewall_plan("22", "22", "direct")[2][0][:2], ["allow", "22/tcp"])
+
+    def test_automatic_mode_change_stops_before_writing_or_arming_a_timer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(access, "PENDING", Path(tmp) / "pending"), \
+             patch.object(access, "selected_access", return_value=("direct", "openssh", "tailnet")), \
+             patch.object(access, "run", return_value="port 22") as command:
+            record = Path(tmp) / "access-selection"
+            record.write_text("tailscale openssh tailnet\n")
+            with self.assertRaisesRegex(ValueError, "Access changed since preflight"):
+                access.stage(Path(tmp), "admin")
+            command.assert_called_once_with("sshd", "-T", capture=True)
+            self.assertEqual(set(Path(tmp).iterdir()), {record, Path(tmp) / "access-result.txt"})
+
+    def test_deny_by_default_needs_an_explicit_ssh_grant_on_a_preconfigured_firewall(self):
+        for saved in ("ufw allow 443/tcp", "ufw deny 22/tcp\nufw allow 80/tcp"):
+            with self.assertRaisesRegex(ValueError, "could block SSH"):
+                access.firewall_plan(saved, "22", "22", True, tightening=True)
+
+    def test_login_connection_recovers_stripped_environment_only_from_ssh_ancestry(self):
+        value = "100.64.0.4 50123 100.64.0.8 22"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, clear=True):
+            proc = Path(tmp)
+            (proc / "environ").write_bytes(b"EXAMPLE=x\0SSH_CONNECTION=" + value.encode() + b"\0")
+            with patch.object(access, "ancestors", return_value=[(proc, "bash", 1), (proc, "sshd-session", 1)]):
+                self.assertEqual(access.login_connection(), value)
+            with patch.object(access, "ancestors", return_value=[(proc, "bash", 1), (proc, "tmux", 1)]):
+                self.assertEqual(access.login_connection(), "")
+
+    def test_compliant_tailnet_skips_redundant_dropin_and_review_only_accounts_keep_access(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
+            folder = Path(tmp)
+            mocks.enter_context(patch.multiple(access, DROP=folder / "policy", USERS=folder / "users", PENDING=folder / "pending"))
+            mocks.enter_context(patch.dict(os.environ, SSH_ACCESS_MODE="auto", clear=True))
+            mocks.enter_context(patch.object(access, "selected_access", return_value=("tailscale", "openssh", "tailnet")))
+            mocks.enter_context(patch.object(access, "active", return_value=True))
+            mocks.enter_context(patch.object(access, "approved_users", return_value=["admin"]))
+            mocks.enter_context(patch.object(access, "provider_users", return_value=([], ["vendor"])))
+            mocks.enter_context(patch.object(access, "validate"))
+            mocks.enter_context(patch.object(access, "reload_ssh"))
+            mocks.enter_context(patch.object(access, "check_listeners"))
+            command = mocks.enter_context(patch.object(access, "run", return_value="port 22\nallowusers admin vendor"))
+            access.stage(folder, "admin")
+            self.assertFalse(access.DROP.exists())
+            self.assertFalse(access.PENDING.exists())
+            command.return_value = "port 22"
+            access.stage(folder, "admin")
+            self.assertIn("AllowUsers admin vendor", access.USERS.read_text())
+            self.assertEqual(json.loads((folder / "access.json").read_text())["providers"], [])
+            self.assertTrue((folder / "vps_audit.py").is_file())
+
+    def test_ingress_checks_docker_publications_without_a_listening_socket(self):
+        policy = "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)"
+        with patch.object(audit.subprocess, "check_output", side_effect=lambda argv, **kw:
+                          '{"nftables":[]}' if argv[0] == "nft" else ""), \
+             patch.object(audit, "local_docker_ports", return_value="web\t[::]:443->443/tcp") as listing:
+            self.assertTrue(audit.local_ingress(policy, ["100.64.0.1"]))
+            listing.return_value = "web\t100.64.0.1:443->443/tcp, 127.0.0.1:80->80/tcp"
+            self.assertFalse(audit.local_ingress(policy, ["100.64.0.1"]))
+
+    def test_inbound_nat_follows_jumps_and_excludes_tailnet_and_loopback_destinations(self):
+        table = {"family": "ip", "table": "nat"}
+        entries = [{"chain": dict(table, name="pre", hook="prerouting")},
+                   {"rule": dict(table, chain="pre", expr=[{"jump": {"target": "services"}}])}]
+        match = {"op": "==", "left": {"payload": {"field": "daddr"}}, "right": "127.0.0.1"}
+        entries.append({"rule": dict(table, chain="services", expr=[{"match": match}, {"dnat": {"port": 80}}])})
+        for addr, exposed in (("127.0.0.1", False), ("100.64.0.1", False), ("192.0.2.8", True)):
+            match["right"] = addr
+            self.assertEqual(bool(list(audit.inbound_translations({"nftables": entries}, ["100.64.0.1"]))), exposed)
 
     def test_audit_flags_public_tcp_but_not_ssh_or_dhcp(self):
         ssh = 'tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))'
@@ -330,9 +412,10 @@ Match Group admins"""
                          migrate=True, final=access.POLICY + "Port 2222\n", socket=True,
                          jail_final="port = 2222\n", cleanup=[["allow", "22/tcp"]], unit="test")
             state["providers"] = ["ubuntu"]
+            m.enter_context(patch.object(access, "provider_users", return_value=(["ubuntu"], [])))
+            disable = m.enter_context(patch.object(access, "disable_provider_users", return_value="Disabled ubuntu."))
             access.confirm(folder, state, "192.0.2.1 45000 192.0.2.2 2222")
-            command.assert_any_call("usermod", "--lock", "--expiredate", "1",
-                                    "--shell", "/usr/sbin/nologin", "ubuntu")
+            disable.assert_called_once_with(["ubuntu"], folder)
             self.assertFalse(access.PENDING.exists())
             self.assertEqual(access.DROP.read_text(), state["final"])
             self.assertEqual(access.JAIL.read_text(), state["jail_final"])

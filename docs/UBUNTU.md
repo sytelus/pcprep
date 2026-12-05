@@ -109,11 +109,9 @@ Run these steps from the non-root account you use to administer the VPS.
    in that terminal. It creates `sy_agent`, `sy_dev` and `sy_deploy`, runs the server
    package setup, and upgrades the installed packages.
 2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
-   with sudo. It preserves the current firewall by default. For a fresh VPS where
-   you want UFW configured for direct SSH, start preparation with
-   `SSH_ACCESS_MODE=direct bash ubuntu/prepare_new_vps.sh`. If it stages an access
-   change, use a second SSH login to run the printed confirmation command within
-   10 minutes. The timer restores the previous
+   with sudo. It inspects local ingress and selects Tailscale or direct SSH
+   automatically. If it stages an access change, use a second SSH login to run
+   the printed confirmation command within 10 minutes. The timer restores the previous
    SSH and firewall configuration if confirmation expires.
 3. **Review the security report**, which runs next in the original session.
    Its findings remain visible in the final exit status even if Git setup succeeds.
@@ -194,21 +192,23 @@ lists completed phases, findings, the private log and backups at exit.
   limits unauthenticated connections. Each connection gets three key attempts and
   30 seconds to log in. An unresponsive client is disconnected after about 15
   minutes. SSH logs the key fingerprint and keeps the current port by default.
-- **Who keeps SSH access:** your admin account, plus every account with its own
-  `Match User` block in the SSH config. `add_user.sh` writes one for each
+- **Who keeps SSH access:** a new allowlist includes your admin, the review-only
+  cloud-init logins described below and accounts with their own `Match User` block.
+  `add_user.sh` writes one for each
   account it creates, so the `sy_*` accounts keep access. Give any other account
   such a block, or an `AllowUsers` entry, before you run the script. If an
   `AllowUsers` list already exists, the script only adds your admin account to
   it.
-- **Provider accounts.** The helper considers `ubuntu` and individual usernames
-  on `name ALL=...` lines in `/etc/sudoers.d/90-cloud-init-users`. Only existing
-  accounts with UID 1000 or higher qualify. It exempts the chosen admin, the user
-  who invoked sudo, and accounts with their own simple `Match User name` SSH block.
-  An `AllowUsers` entry alone grants SSH access but does not exempt a cloud-init
-  account from locking. The helper prints the selected names, locks and expires
-  those accounts and sets their shell to `/usr/sbin/nologin`. It keeps their files.
-- **Firewall.** The default preserves UFW. The access modes below control whether
-  the hardener verifies a tailnet-only route or configures UFW for direct SSH.
+- **Provider accounts.** Only the local `ubuntu` account with UID 1000 or higher
+  is eligible for automatic disabling. The selected admin, the user who invoked
+  sudo and accounts with their own simple `Match User name` SSH block are protected.
+  The script lists other eligible names from `/etc/sudoers.d/90-cloud-init-users`
+  for you to review. It retains those accounts when creating a first SSH allowlist.
+  For `ubuntu` it preserves the home, records the original shell, expiry and lock
+  settings, and prints the exact command to undo a change. An already-disabled
+  `ubuntu` login needs no change.
+- **Firewall.** Automatic detection checks the current login, Tailscale, UFW,
+  listening TCP/UDP sockets and local Docker publications before choosing access policy.
   Hosting-provider firewalls and Tailscale access policies are managed separately.
 - **Fail2ban** bans an address for an hour after 5 failed SSH logins within 10
   minutes.
@@ -259,18 +259,38 @@ lists completed phases, findings, the private log and backups at exit.
 
 | `SSH_ACCESS_MODE` | What a hardening run does |
 |---|---|
-| `preserve` (default) | Keeps the current SSH port and all UFW rules, defaults and activation state, including inactive UFW. Verifies the OpenSSH configuration and listener. Use this when another firewall or your provider controls reachability. |
+| `auto` (default) | Selects Tailscale when the local checks find a usable tailnet SSH route and no public service ports. Otherwise selects direct SSH. Reports its evidence before hardening and again in the end summary. A failed inspection stops access changes. |
+| `preserve` | Keeps the current OpenSSH port and UFW configuration, including inactive UFW. Use this override when an upstream firewall controls reachability. |
 | `tailscale` | Checks that Tailscale is online, UFW has a deny or reject incoming default, and a `tailscale0` SSH rule and listener cover a tailnet address. Checks live IPv6 filtering when IPv6 is active. Stops on possible SSH allows outside the tailnet. Keeps UFW exactly as configured. Any staged change must be confirmed through the tailnet. |
 | `direct` | Configures UFW for OpenSSH. On an inactive firewall with no saved rules, it allows the SSH port from any source and enables UFW. Keeps existing source/interface restrictions and outbound policy. Supports explicit port migration. Selecting this mode on an already restricted host does not add a public exception for an existing scoped rule. |
 
-On a machine already restricted to the tailnet, keep a working login open and run
-`sudo --preserve-env=SSH_CONNECTION SSH_ACCESS_MODE=tailscale bash ubuntu/vps_harden.sh`.
-Passing `SSH_CONNECTION` lets the preflight check address-specific OpenSSH rules for this login.
-This mode expects
-ordinary OpenSSH over Tailscale. Tailscale's built-in SSH server (`tailscale set --ssh`)
-handles tailnet TCP/22 itself and uses tailnet authentication. The check stops if
-that server owns the intended route or if the system OpenSSH service and socket
-are both stopped. On TCP/22, `sudo bash ubuntu/enable_ssh.sh --status` shows the
+Keep the working login open and run `sudo bash ubuntu/vps_harden.sh`. The script
+can recover the original SSH endpoint from the login's process ancestry when
+sudo strips `SSH_CONNECTION`. To preview just
+the decision, run `sudo --preserve-env=SSH_CONNECTION python3 ubuntu/vps_access.py select-mode 22`
+using your current OpenSSH port. A connected Tailscale daemon alone does not
+establish private access. The check considers both IP families, UFW's incoming
+and routed policies, public allowances, container ports and incoming nftables
+port translations. A UDP allowance
+owned exclusively by `tailscaled` is printed separately as encrypted transport.
+A wildcard listener can be filtered by UFW. An inactive UFW can also be safe
+when services bind exclusively to loopback or the tailnet. These are host-local
+observations. Provider firewalls and end-to-end reachability require independent verification.
+
+If a public service exists alongside tailnet SSH, automatic direct mode retains
+existing SSH restrictions. A fresh firewall rule for a verified tailnet login is
+scoped to `tailscale0`. If Tailscale is online and a fresh unrestricted rule
+would depend on an unknown login route, the script stops before applying it.
+It checks the selection again before staging access changes.
+
+For ordinary OpenSSH over Tailscale, the script checks the effective SSH policy
+and fixes outstanding gaps. When it detects Tailscale's built-in SSH server on
+tailnet TCP/22, it continues host hardening and leaves access to `tailscaled`.
+It skips OpenSSH changes, the OpenSSH Fail2ban jail and provider-account locks.
+If that native login coexists with a public service, the summary reports the
+exposure for review and the run returns a finding.
+The explicit `tailscale` override verifies ordinary OpenSSH. On TCP/22,
+`sudo bash ubuntu/enable_ssh.sh --status` shows the
 current configuration. The separate `--disable` action can switch an existing
 public TCP/22 allowance to `tailscale0` and allows UDP/41641 for direct Tailscale
 connections. Use it only for an intentional switch. Invoking that helper
@@ -282,7 +302,7 @@ a tighter `MaxAuthTries`.
 
 #### What vps_access.py does
 
-`vps_harden.sh` calls `vps_access.py preflight` before changing host policy and
+`vps_harden.sh` calls `vps_access.py select-mode` and `preflight` before changing host policy and
 `stage` in its final access phase. Preflight checks the admin's authorized public
 key and the selected route. To preview the exact provider accounts on this VPS,
 run `sudo python3 ubuntu/vps_access.py list-provider-users "$(id -un)"` from the
@@ -293,12 +313,28 @@ When SSH or UFW needs to change, the helper snapshots the affected files under
 login open, start a fresh OpenSSH connection as the selected admin and run the
 **exact confirmation command printed by the hardener** in that new session.
 It uses the helper and backup directory from this particular run. On confirmation,
-the helper completes any port migration, cancels the timer and disables eligible
-provider logins. On an already-configured run it verifies the listener and
-applies the account locks immediately. If the timer expires, the recovery copy
+the helper completes any port migration, cancels the timer and disables the
+eligible `ubuntu` login. On an already-configured OpenSSH run it verifies the
+listener first. If the timer expires, the recovery copy
 restores the staged access configuration. Global `AllowAgentForwarding no`
 prevents forwarding your workstation agent into the session. Your local
 `ssh-agent` can still supply the key used to log in.
+
+#### Recover settings from a hardening run
+
+The script prints the backup directory and log as soon as it creates them,
+then reports which files it copies. While access confirmation is pending, the
+end summary prints the exact `sudo /usr/bin/python3 .../vps_access.py rollback ...`
+command for that run. After confirmation, `access-recovery.txt` contains per-file
+manual restore and validation steps for use from a working console.
+
+`host-recovery.txt` lists the previous managed configurations and how to restore
+individual files. It also references saved live sysctl values when changed.
+`unit-states.txt` records the previous states of inspected VM units. If `ubuntu`
+was changed, `ubuntu-restore.txt` records the command to restore its original
+login settings. Review the pertinent entries before restoring a file and
+reloading its service. A provider VM snapshot serves a whole-server rollback,
+including package installations and changes to file permissions.
 
 #### Scheduled work and backups
 

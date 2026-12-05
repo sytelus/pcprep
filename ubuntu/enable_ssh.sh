@@ -12,6 +12,7 @@ usage() {
     cat <<EOF
 Usage: $name [--enable | --disable | --status | --help]
        $name --check-tailscale PORT [LOCAL_TAILSCALE_IP]
+       $name --detect-access PORT
 
   --enable   Add the unrestricted UFW allow rule for TCP/22 (also the default).
   --disable  Allow TCP/22 on tailscale0 and UDP/41641, then remove the
@@ -19,6 +20,8 @@ Usage: $name [--enable | --disable | --status | --help]
   --status   Show UFW policy, local TCP/22 listeners, Tailscale and this session.
   --check-tailscale  Read-only check of UFW policy, Tailscale and a listener on PORT.
              An optional address must be a usable local Tailscale destination.
+  --detect-access  Inspect public service ports and the SSH route. Prints findings
+             to stderr and the mode, SSH server and session route to stdout.
   --help     Show this help.
 
 Changes require active UFW. Run --disable with a working tailnet login.
@@ -179,6 +182,7 @@ report_tailscale() {
     local summary iface_ips addr
     local -a fields
     tail_ips=()
+    tail_online=0
     if ! command -v tailscale >/dev/null; then
         echo 'Tailscale: not installed.'
         return 0
@@ -203,6 +207,7 @@ except (ValueError, KeyError, AttributeError, TypeError):
     read -r -a fields <<< "$summary"
     printf 'Tailscale: %s (self %s).\n' "${fields[0]}" "${fields[1]}"
     [[ ${fields[0]} == Running && ${fields[1]} == online ]] || return 0
+    tail_online=1
     if ! iface_ips=$(ip -o addr show dev tailscale0 up |
         awk '$3 == "inet" || $3 == "inet6" {sub(/\/.*/, "", $4); printf " %s ", $4}'); then
         echo 'Tailscale: could not inspect the tailscale0 interface.' >&2
@@ -346,10 +351,51 @@ do_disable() {
     reachability_note
 }
 
+tailnet_ssh_server() {
+    # Only emit the SSH server choice. Daemon preferences stay out of the log.
+    tailscale debug prefs | python3 -c '
+import json, sys
+prefs = json.load(sys.stdin)
+enabled = prefs.get("RunSSH")
+if type(enabled) is not bool:
+    sys.exit("Error: could not determine which server handles tailnet TCP/22.")
+print("blocked" if prefs.get("ShieldsUp") is True else "native" if enabled else "openssh")
+'
+}
+
+verify_input_filter() {
+    local command=$1 chain=$2 rules
+    local -a filter=("$command")
+    if (( EUID != 0 )); then filter=(sudo "$command"); fi
+    rules=$("${filter[@]}" -S INPUT) || { echo "Error: could not read live $command INPUT rules." >&2; return 1; }
+    if ! awk -v chain="$chain" -v strict="${3:-0}" '
+        $0 == "-P INPUT DROP" { drop = 1 }
+        $0 == "-A INPUT -j " chain { ufw = 1 }
+        strict && /^-A INPUT / && / -j ACCEPT( |$)/ {
+            if ($0 ~ /^-A INPUT -i (lo|tailscale0) / || $0 ~ / --ctstate (RELATED,ESTABLISHED|ESTABLISHED,RELATED|ESTABLISHED)( |$)/) next
+            print "Additional live INPUT allowance: " $0 > "/dev/stderr"
+            other = 1
+        }
+        END { exit !(drop && ufw && !other) }
+    ' <<< "$rules"; then
+        echo "The live $command INPUT rules do not establish deny-by-default UFW filtering." >&2
+        return 2
+    fi
+}
+
+verify_ipv6_filter() {
+    local rc
+    if [[ -r /proc/net/if_inet6 ]] && read -r _ < /proc/net/if_inet6; then
+        verify_input_filter ip6tables ufw6-before-input "${1:-0}" || {
+            rc=$?
+            echo 'Error: IPv6 is active and its filtering could not be verified.' >&2
+            return "$rc"
+        }
+    fi
+}
+
 check_tailscale_access() {
-    local destination=${1:-} families addr family
-    local -a ip6_filter=(ip6tables)
-    if (( EUID != 0 )); then ip6_filter=(sudo ip6tables); fi
+    local destination=${1:-} families addr family server
     require_active
     if [[ ! $incoming_policy =~ ^(deny|reject)$ || -n $public_families || -n $other_allows ]]; then
         printf 'Error: UFW must deny or reject unmatched incoming traffic and restrict TCP/%s to tailscale0.\n%s\n' \
@@ -359,30 +405,14 @@ check_tailscale_access() {
     report_tailscale
     if (( ${#tail_ips[@]} == 0 )); then echo 'Error: no working tailscale0 address.' >&2; return 1; fi
     if [[ $ssh_port == 22 ]]; then
-        # The native Tailscale SSH server intercepts tailnet TCP/22 before sshd.
-        # Consume preferences locally and print only the SSH setting.
-        tailscale debug prefs | python3 -c '
-import json, sys
-enabled = json.load(sys.stdin).get("RunSSH")
-if enabled is True:
-    sys.exit("Error: Tailscale SSH handles tailnet TCP/22. This hardener needs a system OpenSSH login.")
-if enabled is not False:
-    sys.exit("Error: could not verify which SSH server handles tailnet TCP/22.")
-'
+        server=$(tailnet_ssh_server)
+        if [[ $server == native ]]; then echo 'Error: Tailscale SSH handles tailnet TCP/22.' >&2; return 1; fi
+        if [[ $server == blocked ]]; then echo 'Error: Tailscale shields-up blocks incoming connections.' >&2; return 1; fi
     fi
     families=$(ssh_rules tailnet-access)
     # UFW may show no v6 user rules even when it correctly drops incoming v6.
     # Check the live filter. A v4-only tailnet setup needs no new v6 allow rule.
-    if [[ -r /proc/net/if_inet6 ]] && read -r _ < /proc/net/if_inet6; then
-        if ! "${ip6_filter[@]}" -S INPUT | awk '
-            $0 == "-P INPUT DROP" { drop = 1 }
-            $0 == "-A INPUT -j ufw6-before-input" { ufw = 1 }
-            END { exit !(drop && ufw) }
-        '; then
-            echo 'Error: IPv6 is active. Cannot verify a restrictive live IPv6 UFW input policy.' >&2
-            return 1
-        fi
-    fi
+    verify_ipv6_filter || return 1
     check_prior_blocks tailnet
     report_listeners
     for addr in "${tail_ips[@]}"; do
@@ -397,12 +427,97 @@ if enabled is not False:
     return 1
 }
 
-if [[ ${1:-} == --check-tailscale ]]; then
+detect_access() {
+    local dir rc=0 client peer_port destination session_port extra addr families family server blocks service return_path
+    detected_mode=direct
+    detected_server=openssh
+    session_route=unknown
+    dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    read_firewall
+    if ! report_tailscale; then
+        service=$(systemctl show tailscaled.service -p ActiveState --value)
+        if [[ $service != inactive && $service != failed ]]; then return 1; fi
+        echo "tailscaled.service is $service."
+    fi
+    read -r client peer_port destination session_port extra <<< "${SSH_CONNECTION:-}"
+    if [[ -n $client && $peer_port =~ ^[0-9]+$ && -n $destination && $session_port =~ ^[0-9]+$ && -z $extra ]]; then
+        session_route=direct
+        if (( ${#tail_ips[@]} )); then
+            return_path=$(ip -o route get "$client" from "$destination")
+            case " $return_path " in
+                *' dev tailscale0 '*) session_route=tailnet ;;
+                *' dev lo '*) session_route=unknown ;;
+                *) if [[ " ${tail_ips[*]} " == *" $destination "* ]]; then session_route=unknown; fi ;;
+            esac
+        fi
+        echo "This SSH login reached $destination on TCP/$session_port ($session_route)."
+    else
+        echo 'No SSH session endpoint available. Using local interface and firewall evidence.'
+    fi
+    python3 "$dir/vps_audit.py" ingress "${tail_ips[@]}" <<< "$firewall_report" || rc=$?
+    case $rc in 0|2) ;; *) echo 'Error: local exposure inspection failed.' >&2; return "$rc";; esac
+    if (( ${#tail_ips[@]} == 0 )); then
+        if (( tail_online )) || [[ -d /sys/class/net/tailscale0 ]]; then
+            session_route=unknown
+            echo 'Tailscale state or its kernel interface exists without a verified address. The login route is unknown.'
+        elif [[ $session_route == unknown ]]; then session_route=no-tailnet; fi
+        echo 'Direct SSH selected: no online Tailscale address on tailscale0.'
+        return
+    fi
+    server=$(tailnet_ssh_server)
+    if [[ $server == blocked ]]; then echo 'Direct SSH selected: Tailscale has shields-up enabled.'; return; fi
+    if (( rc == 2 )) || [[ $session_route == direct ]]; then
+        if [[ $server == native && $session_route == tailnet && $session_port == 22 ]]; then
+            detected_server=native
+            echo 'Native Tailscale SSH handles this login; public service exposure needs separate attention.'
+        fi
+        echo 'Direct SSH selected from the inbound policy, listeners or current login shown above.'
+        return
+    fi
+    if [[ $firewall_state == active ]]; then
+        rc=0
+        verify_input_filter iptables ufw-before-input 1 || rc=$?
+        if (( rc == 0 )); then verify_ipv6_filter 1 || rc=$?; fi
+        if (( rc == 2 )); then echo 'Direct SSH selected: live filtering could not establish tailnet-only ingress.'; return; fi
+        if (( rc != 0 )); then return "$rc"; fi
+    fi
+    if [[ $server == native && ${session_port:-22} == 22 ]]; then
+        detected_mode=tailscale
+        detected_server=native
+        echo 'Tailscale mode selected: tailscaled handles SSH on tailnet TCP/22.'
+        return
+    fi
+    report_listeners
+    families=$(ssh_rules tailnet-access)
+    blocks=$(ssh_rules tailnet-block)
+    if [[ -z $blocks ]]; then
+        for addr in "${tail_ips[@]}"; do
+            family=IPv4
+            if [[ $addr == *:* ]]; then family=IPv6; fi
+            if listens_on "$addr" && { [[ $session_route == tailnet && $destination == "$addr" && $session_port == "$ssh_port" ]] ||
+                [[ $families == *"$family"* || $firewall_state == inactive ]]; }; then
+                detected_mode=tailscale
+                echo "Tailscale mode selected: OpenSSH listens on $addr port $ssh_port and public service ports are restricted."
+                return
+            fi
+        done
+    fi
+    echo "Direct SSH selected: could not verify a usable tailnet OpenSSH route on TCP/$ssh_port."
+    if [[ -n $blocks ]]; then printf 'Possible blocking rule:\n%s\n' "$blocks"; fi
+}
+
+if [[ ${1:-} == --detect-access || ${1:-} == --check-tailscale ]]; then
     if (( $# < 2 || $# > 3 )) || [[ ! $2 =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$2 > 65535 )); then
         usage >&2; exit 2
     fi
     ssh_port=$2
-    check_tailscale_access "${3:-}"
+    if [[ $1 == --detect-access ]]; then
+        if (( $# != 2 )); then usage >&2; exit 2; fi
+        detect_access >&2
+        printf '%s %s %s\n' "$detected_mode" "$detected_server" "$session_route"
+    else
+        check_tailscale_access "${3:-}"
+    fi
     exit
 fi
 if (( $# > 1 )); then usage >&2; exit 2; fi

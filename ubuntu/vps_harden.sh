@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Harden a prepared Ubuntu 24.04/26.04 VPS. Keep your existing SSH session open.
-# Run as your admin: sudo bash ubuntu/vps_harden.sh (preserves the host firewall).
-# From a tailnet login: sudo --preserve-env=SSH_CONNECTION SSH_ACCESS_MODE=tailscale bash ubuntu/vps_harden.sh
+# From your admin login: sudo bash ubuntu/vps_harden.sh
+# The default inspects this host before choosing Tailscale or direct SSH.
 # Account selection, options, recovery and guide conflicts are in docs/UBUNTU.md.
 
 print_plan() {
@@ -27,11 +27,11 @@ System changes made as needed
 - Limit SSH sign-in attempts, connections awaiting login and timeouts for unresponsive clients.
 - Log the fingerprint of the SSH key used for each login.
 - Block SSH agent forwarding, X11 forwarding, tunnel devices and public reverse forwards by default.
-- Include the admin in the SSH allowlist and users with their own SSH rules when creating a new list.
+- Include the admin, users with individual SSH rules and review-only cloud logins in a new SSH allowlist.
 - In direct mode, enable UFW if needed and restrict unmatched incoming connections.
 - In direct mode, add an SSH rule on a fresh firewall or migrate it to the requested SSH_PORT.
 - Set a 10-minute rollback timer for access changes until a new admin login confirms them.
-- Disable eligible ubuntu and cloud-init sudo accounts, keeping their home directories.
+- Disable the eligible ubuntu login after verifying OpenSSH access and retain its home directory.
 PLAN
 }
 
@@ -43,6 +43,10 @@ phase=Preflight
 completed=()
 findings=()
 log_pid=
+export SSH_ACCESS_MODE=${SSH_ACCESS_MODE:-auto}
+selected=undetermined
+backend=undetermined
+snapshot_done=0
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 begin() { phase=$1; printf '\n==> %s\n' "$phase"; }
 done_phase() { completed+=("$phase"); printf 'OK: %s\n' "$phase"; }
@@ -57,7 +61,27 @@ finish() {
     if (( ${#completed[@]} )); then printf 'Completed phases:\n'; printf '  %s\n' "${completed[@]}"; fi
     if (( ${#findings[@]} )); then printf 'Needs attention:\n'; printf '  %s\n' "${findings[@]}"; fi
     if [[ -n $log_pid ]]; then
-        printf 'Backup: %s\nLog: %s\n' "$backup" "$log"
+        printf '\nAccess summary (requested %s, selected %s, SSH server %s)\n' "$SSH_ACCESS_MODE" "$selected" "$backend"
+        if [[ -s $backup/access-findings.txt ]]; then cat -- "$backup/access-findings.txt"; fi
+        if [[ -s $backup/access-result.txt ]]; then cat -- "$backup/access-result.txt"
+        else echo 'Access changes did not finish. See the failed phase or pending timer below.'; fi
+        if [[ -s $backup/provider-review.txt ]]; then cat -- "$backup/provider-review.txt"; fi
+        if [[ -s $backup/host-changes.txt ]]; then echo 'Recorded host changes:'; cat -- "$backup/host-changes.txt"; fi
+        printf 'Backup directory: %s\nLog: %s\n' "$backup" "$log"
+        if (( snapshot_done )); then printf 'Configuration snapshot completed for %s.\n' "${configuration[*]}"
+        else echo 'Initial configuration snapshot did not complete.'; fi
+        if [[ -f /run/pcprep-vps-pending && $(< /run/pcprep-vps-pending) == "$backup" ]]; then
+            printf 'Keep this session open. Confirm from a new login as printed above, or roll back now:\n'
+            printf '  sudo /usr/bin/python3 %q rollback %q\n' "$backup/vps_access.py" "$backup"
+            echo 'Without confirmation the ten-minute timer restores the staged access changes.'
+        elif [[ -f $backup/access-recovery.txt ]]; then
+            printf 'To roll back access manually from a working console, review the exact restore steps:\n  sudo cat %q\n' "$backup/access-recovery.txt"
+        fi
+        if [[ -s $backup/ubuntu-restore.txt ]]; then echo 'To restore the original ubuntu login settings:'; cat -- "$backup/ubuntu-restore.txt"; fi
+        if [[ -s $backup/host-recovery.txt ]]; then printf 'Host configuration recovery instructions:\n  sudo cat %q\n' "$backup/host-recovery.txt"; fi
+        if [[ -s $backup/unit-states.txt ]]; then printf 'Previous VM unit enablement and activity: %s/unit-states.txt\n' "$backup"; fi
+        echo 'The access timer covers staged SSH and UFW changes. Use the host backups for individual settings.'
+        echo 'For a whole-server rollback, including packages and file permissions, use your provider snapshot.'
         exec 1>&3 2>&4 3>&- 4>&-
         if ! wait "$log_pid"; then
             printf 'ERROR: Could not finish writing %s. Check disk space and permissions.\n' "$log" >&2
@@ -76,8 +100,7 @@ print_plan
 [[ $ID == ubuntu && ($VERSION_ID == 24.04 || $VERSION_ID == 26.04) ]] || die "Expected Ubuntu 24.04 or 26.04."
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 admin=${SSH_ALLOWED_USER:-${SUDO_USER:-}}
-export SSH_ACCESS_MODE=${SSH_ACCESS_MODE:-preserve}
-if [[ ! $admin =~ ^[a-z_][a-z0-9_-]*$ ]] || ! id -- "$admin" >/dev/null; then
+if [[ ! $admin =~ ^[a-z_][a-z0-9_-]*$ ]] || ! id -- "$admin" >/dev/null || [[ $(id -u -- "$admin") == 0 ]]; then
     die "Set SSH_ALLOWED_USER to an existing non-root admin."
 fi
 auto_reboot=${AUTO_REBOOT:-1}
@@ -89,14 +112,19 @@ reboot_policy=false
 recidive_policy=false
 if [[ $auto_reboot == 1 ]]; then reboot_policy=true; fi
 if [[ $recidive == 1 ]]; then recidive_policy=true; fi
-for cmd in sshd ssh-keygen ufw nft fail2ban-client unattended-upgrade systemctl systemd-run ss sudo \
+for cmd in ufw nft unattended-upgrade systemctl systemd-run ss sudo \
            flock tee apt-get dpkg-query runuser systemd-detect-virt lsblk run-parts; do
     command -v "$cmd" >/dev/null || die "Missing $cmd. Run prepare_new_vps.sh and retry."
 done
 /usr/bin/python3 -c 'from systemd import journal' || die "Install python3-systemd."
 exec 8>/run/pcprep-vps-setup.lock
 flock -n 8 || die "Another VPS setup is running."
-[[ ! -e /run/pcprep-vps-pending ]] || die "Confirm the pending SSH change or wait for rollback."
+if [[ -e /run/pcprep-vps-pending ]]; then
+    pending=$(< /run/pcprep-vps-pending)
+    printf 'Another access change is pending. To roll it back now:\n  sudo /usr/bin/python3 %q rollback %q\n' \
+        "$pending/vps_access.py" "$pending" >&2
+    die "Confirm that run or let its ten-minute timer restore access."
+fi
 backup=$(mktemp -d "/root/vps_setup_backup_$(date +%Y%m%d_%H%M%S)_XXXXXX")
 log="/var/log/${backup##*/}.log"
 : > "$log"
@@ -108,14 +136,38 @@ printf 'Backup: %s\nLog: %s\n' "$backup" "$log"
 host_phase() { /usr/bin/python3 -B "$script_dir/vps_host.py" "$1" "$backup" "${@:2}"; }
 access() { /usr/bin/python3 -B "$script_dir/vps_access.py" "$@"; }
 
-begin "Verify SSH and back up SSH and sudoers"
-[[ -d /run/sshd ]] || install -d -m 0755 /run/sshd
-sshd -t
-effective=$(sshd -T)
-port=$(awk '$1 == "port" {print $2}' <<<"$effective" | sort -u)
-[[ $port =~ ^[0-9]+$ ]] || die "Multiple existing SSH ports require a manual migration."
-access preflight "$admin" "$port"
-cp -a -- /etc/ssh /etc/sudoers.d "$backup/"
+begin "Inspect ingress and select the SSH access mode"
+SSH_CONNECTION=$(access login-connection)
+export SSH_CONNECTION
+port=22
+configured_ports=
+if command -v sshd >/dev/null; then
+    [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd
+    if effective=$(sshd -T); then
+        configured_ports=$(awk '$1 == "port" {print $2}' <<<"$effective" | sort -u)
+        if [[ $configured_ports =~ ^[0-9]+$ ]]; then port=$configured_ports; fi
+    fi
+fi
+if ! access select-mode "$port" >"$backup/access-selection" 2>"$backup/access-findings.txt"; then
+    cat -- "$backup/access-findings.txt" >&2
+    die "Could not inspect the access route. SSH and UFW have not been changed."
+fi
+read -r selected backend route <"$backup/access-selection"
+cat -- "$backup/access-findings.txt"
+printf 'Using %s mode with %s (requested %s, session route %s).\n' "$selected" "$backend" "$SSH_ACCESS_MODE" "$route"
+if [[ $backend == openssh ]]; then
+    for cmd in sshd ssh-keygen fail2ban-client; do command -v "$cmd" >/dev/null || die "Missing $cmd for OpenSSH hardening."; done
+    [[ $configured_ports =~ ^[0-9]+$ ]] || die "Expected one valid OpenSSH port. Check sshd -T."
+    sshd -t
+fi
+access preflight "$admin" "$port" --selection "$backup/access-selection"
+done_phase
+begin "Back up SSH and sudoers before host changes"
+configuration=(/etc/sudoers.d)
+if [[ -d /etc/ssh ]]; then configuration+=(/etc/ssh); fi
+printf 'Copying %s to %s before hardening.\n' "${configuration[*]}" "$backup"
+cp -a -- "${configuration[@]}" "$backup/"
+snapshot_done=1
 done_phase
 
 begin "Configure and verify daily security updates"
@@ -146,37 +198,6 @@ fi
 if [[ -f /run/reboot-required ]]; then printf 'A system reboot is pending.\n'; fi
 done_phase
 
-begin "Configure and verify Fail2ban"
-jail=/etc/fail2ban/jail.d/90-pcprep.local
-# Scope the thresholds to the SSH jail. The recidive choice also supersedes an old jail.local.
-cat >"$backup/jails" <<EOF
-# Managed by pcprep vps_setup.sh
-[sshd]
-enabled = true
-backend = systemd
-journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth
-port = $port
-ignoreip = ${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}
-maxretry = ${FAIL2BAN_MAXRETRY:-5}
-findtime = ${FAIL2BAN_FINDTIME:-600}
-bantime = ${FAIL2BAN_BANTIME:-3600}
-
-[recidive]
-enabled = $recidive_policy
-EOF
-if [[ $recidive == 1 ]]; then
-    cat >>"$backup/jails" <<EOF
-backend = polling
-logpath = /var/log/fail2ban.log
-banaction = %(banaction_allports)s
-ignoreip = ${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}
-maxretry = ${FAIL2BAN_RECIDIVE_MAXRETRY:-5}
-findtime = ${FAIL2BAN_RECIDIVE_FINDTIME:-86400}
-bantime = ${FAIL2BAN_RECIDIVE_BANTIME:-604800}
-EOF
-    [[ -e /var/log/fail2ban.log ]] || install -m 0640 /dev/null /var/log/fail2ban.log
-fi
-host_phase install-config "$backup/jails" "$jail"
 start_jails() {
     fail2ban-client -t && systemctl enable --now fail2ban || return 1
     # systemd can finish before the control socket is ready.
@@ -191,12 +212,48 @@ start_jails() {
     fail2ban-client ping >&2
     return 1
 }
-if ! start_jails; then
-    host_phase restore-config "$jail"
-    systemctl restart fail2ban || die "Previous jail file restored, but Fail2ban failed to restart."
-    die "Fail2ban failed validation. Previous settings restored."
+
+if [[ $backend == openssh ]]; then
+    begin "Configure and verify Fail2ban"
+    jail=/etc/fail2ban/jail.d/90-pcprep.local
+    # Scope the thresholds to the SSH jail. The recidive choice also supersedes an old jail.local.
+    cat >"$backup/jails" <<EOF
+# Managed by pcprep vps_setup.sh
+[sshd]
+enabled = true
+backend = systemd
+journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth
+port = $port
+ignoreip = ${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}
+maxretry = ${FAIL2BAN_MAXRETRY:-5}
+findtime = ${FAIL2BAN_FINDTIME:-600}
+bantime = ${FAIL2BAN_BANTIME:-3600}
+
+[recidive]
+enabled = $recidive_policy
+EOF
+    if [[ $recidive == 1 ]]; then
+        cat >>"$backup/jails" <<EOF
+backend = polling
+logpath = /var/log/fail2ban.log
+banaction = %(banaction_allports)s
+ignoreip = ${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}
+maxretry = ${FAIL2BAN_RECIDIVE_MAXRETRY:-5}
+findtime = ${FAIL2BAN_RECIDIVE_FINDTIME:-86400}
+bantime = ${FAIL2BAN_RECIDIVE_BANTIME:-604800}
+EOF
+        [[ -e /var/log/fail2ban.log ]] || install -m 0640 /dev/null /var/log/fail2ban.log
+    fi
+    host_phase install-config "$backup/jails" "$jail"
+    if ! start_jails; then
+        host_phase restore-config "$jail"
+        systemctl restart fail2ban || die "Previous jail file restored, but Fail2ban failed to restart."
+        die "Fail2ban failed validation. Previous settings restored."
+    fi
+    done_phase
+else
+    echo 'Native Tailscale SSH handles login. Skipping the OpenSSH Fail2ban jail.'
 fi
-done_phase
 
 begin "Install audit and integrity prerequisites"
 installed() {
@@ -219,6 +276,7 @@ if (( ${#missing[@]} )); then
     printf 'Installing: %s\n' "${missing[*]}"
     DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends -y install "${missing[@]}"
     for pkg in "${missing[@]}"; do installed "$pkg" || die "Package $pkg did not finish installing."; done
+    printf 'Installed packages: %s\n' "${missing[*]}" >>"$backup/host-changes.txt"
 fi
 done_phase
 
@@ -232,14 +290,16 @@ begin "Check SSH directory and key permissions"
 host_phase ssh-permissions "$admin"
 done_phase
 begin "Install and verify persistent and live audit rules"
-host_phase audit "$admin" "$port"
+if [[ $backend == native ]]; then host_phase audit "$admin"; else host_phase audit "$admin" "$port"; fi
 done_phase
 begin "Schedule and run package checksum verification"
 host_phase integrity
 done_phase
 
 begin "Report network exposure and failed systemd units"
-if /usr/bin/python3 -B "$script_dir/vps_audit.py" report; then
+report_args=(report)
+if [[ $backend == native ]]; then report_args+=(--native-ssh); fi
+if /usr/bin/python3 -B "$script_dir/vps_audit.py" "${report_args[@]}"; then
     :
 else
     rc=$?
@@ -256,8 +316,15 @@ fi
 done_phase
 
 # Run last: package checks must not consume the ten-minute confirmation window.
-begin "Verify or stage OpenSSH access in $SSH_ACCESS_MODE mode"
-access stage "$backup" "$admin"
+begin "Verify or stage access in $selected mode"
+if [[ $backend == native ]]; then
+    current=$(access select-mode "$port")
+    [[ $current == "$(<"$backup/access-selection")" ]] || die "Access changed since preflight. Inspect the new findings."
+    echo 'Verified native Tailscale SSH. Kept OpenSSH, UFW and provider logins as configured.' | tee "$backup/access-result.txt"
+    if [[ $selected == direct ]]; then findings+=("Review the public exposure listed above. Administration uses native Tailscale SSH."); fi
+else
+    access stage "$backup" "$admin"
+fi
 if ! host_phase verify-sysctl; then
     if [[ -e /run/pcprep-vps-pending ]]; then access rollback "$backup"; fi
     die "Kernel settings changed during firewall activation. Review the reported control."
@@ -267,7 +334,7 @@ phase=Finished
 if [[ -e /run/pcprep-vps-pending ]]; then
     printf 'PENDING: keep this session open. Confirm from a new SSH login using the command above.\n'
 else
-    printf 'OpenSSH verified in %s mode. No access change is pending.\n' "$SSH_ACCESS_MODE"
+    printf 'Access verified in %s mode. No access change is pending.\n' "$selected"
 fi
 if (( ${#findings[@]} )); then exit 2; fi
 printf 'VPS hardening phases finished.\n'

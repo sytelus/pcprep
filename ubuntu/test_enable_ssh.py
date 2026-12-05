@@ -26,9 +26,13 @@ class FirewallCLI(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.env = {"PATH": tmp.name, "HOME": tmp.name, "FIXTURE": tmp.name}
-        for name in ("bash", "cat", "awk", "python3"):
+        for name in ("bash", "cat", "awk", "python3", "dirname"):
             (self.root / name).symlink_to(shutil.which(name))
-        self.stub("sudo", 'case "$1" in ufw|ip6tables) exec "$@" ;; *) exit 92 ;; esac')
+        self.stub("sudo", 'case "$1" in ufw|iptables|ip6tables) exec "$@" ;; *) exit 92 ;; esac')
+        self.stub("iptables", 'test "$*" = "-S INPUT" || exit 91\ncat "$FIXTURE/filter4"')
+        self.stub("nft", """test "$*" = "-j list ruleset" || exit 91
+echo '{"nftables":[]}'""")
+        (self.root / "filter4").write_text("-P INPUT DROP\n-A INPUT -j ufw-before-input\n")
         self.stub("ip6tables", 'test "$*" = "-S INPUT" || exit 91\ncat "$FIXTURE/filter6"')
         (self.root / "filter6").write_text("-P INPUT DROP\n-A INPUT -j ufw6-before-input\n")
         self.stub("ufw", """
@@ -39,10 +43,18 @@ if [ "$*" = "status verbose" ]; then
     if [ -f "$FIXTURE/status.$((index+1))" ]; then echo $((index+1)) > "$FIXTURE/index"; fi
     cat "$FIXTURE/status.$index"
 fi""")
-        self.stub("ss", """test "$*" = "-H -ltn sport = :${TEST_PORT:-22}" || exit 91
-cat "$FIXTURE/listeners" """)
-        self.stub("ip", """test "$*" = "-o addr show dev tailscale0 up" || exit 91
-cat "$FIXTURE/addresses" """)
+        self.stub("ss", """case "$*" in
+    "-H -ltn sport = :${TEST_PORT:-22}") cat "$FIXTURE/listeners" ;;
+    "-H -ltunp") cat "$FIXTURE/sockets" ;;
+    *) exit 91 ;;
+esac""")
+        (self.root / "sockets").write_text('tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1,fd=3))\n')
+        self.stub("ip", """case "$*" in
+    "-o addr show dev tailscale0 up") cat "$FIXTURE/addresses" ;;
+    "-o route get 100."*) echo "$4 dev tailscale0 src $6" ;;
+    "-o route get "*) echo "$4 dev eth0 src $6" ;;
+    *) exit 91 ;;
+esac""")
         self.stub("tailscale", """case "$*" in
     "status --json") cat "$FIXTURE/tailscale.json" ;;
     "debug prefs") cat "$FIXTURE/prefs.json" ;;
@@ -194,6 +206,52 @@ esac""")
             self.assertFalse(self.calls)
         self.reports(active())
         self.assertIn("did not list", self.invoke("--enable", code=1))
+
+    def test_auto_distinguishes_tailscale_transport_from_other_public_allowances(self):
+        transport = "41641/udp                  ALLOW IN    Anywhere"
+        self.reports(active(TAIL4, TAIL6, transport))
+        self.env["SSH_CONNECTION"] = f"100.64.0.5 45000 {TAIL_IP} 22"
+        sockets = self.root / "sockets"
+        sockets.write_text(sockets.read_text() + 'udp UNCONN 0 0 *:41641 *:* users:(("tailscaled",pid=2,fd=4))\n')
+        out = self.invoke("--detect-access", "22")
+        self.assertIn("tailscale openssh tailnet", out)
+        self.assertIn("encrypted transport", out)
+        self.assertFalse(self.writes)
+        for rule in ("443/tcp (v6)       LIMIT IN    Anywhere (v6)", "53/udp   ALLOW IN    192.0.2.7",
+                     "80/tcp on eth1       ALLOW FWD   Anywhere on eth0"):
+            self.reports(active(TAIL4, TAIL6, transport, rule))
+            out = self.invoke("--detect-access", "22")
+            self.assertIn("direct openssh tailnet", out)
+            self.assertIn(rule, out)
+            self.assertFalse(self.writes)
+        self.reports(active(TAIL4, TAIL6, transport))
+        sockets.write_text(sockets.read_text().replace("tailscaled", "other"))
+        self.assertIn("direct openssh tailnet", self.invoke("--detect-access", "22"))
+        self.assertFalse(self.writes)
+
+    def test_auto_distinguishes_native_private_bindings_direct_login_and_failure(self):
+        self.reports(active(TAIL4, TAIL6))
+        self.assertIn("tailscale openssh unknown", self.invoke("--detect-access", "22"))
+        filter4 = self.root / "filter4"
+        original = filter4.read_text()
+        filter4.write_text(original + "-A INPUT -p tcp --dport 22 -j ACCEPT\n")
+        self.assertIn("direct openssh unknown", self.invoke("--detect-access", "22"))
+        filter4.write_text(original)
+        self.env["SSH_CONNECTION"] = "192.0.2.5 40000 192.0.2.8 22"
+        self.assertIn("direct openssh direct", self.invoke("--detect-access", "22"))
+        self.env["SSH_CONNECTION"] = f"100.64.0.5 45000 {TAIL_IP} 22"
+        self.reports("Status: inactive")
+        self.assertIn("direct openssh tailnet", self.invoke("--detect-access", "22"))
+        (self.root / "sockets").write_text(f"tcp LISTEN 0 128 {TAIL_IP}:22 0.0.0.0:*\n")
+        (self.root / "listeners").write_text(f"LISTEN 0 128 {TAIL_IP}:22 0.0.0.0:*\n")
+        self.assertIn("tailscale openssh tailnet", self.invoke("--detect-access", "22"))
+        (self.root / "prefs.json").write_text('{"RunSSH": true}')
+        (self.root / "sockets").write_text("")
+        (self.root / "listeners").write_text("")
+        self.assertIn("tailscale native tailnet", self.invoke("--detect-access", "22"))
+        self.env["FAIL_ON"] = "status verbose"
+        self.assertIn("failed", self.invoke("--detect-access", "22", code=37))
+        self.assertFalse(self.writes)
 
     def test_disable_verifies_replacement_before_removal_and_is_repeatable(self):
         both = (PUBLIC4, PUBLIC6)

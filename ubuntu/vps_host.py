@@ -21,6 +21,17 @@ AUDIT = Path("/etc/audit/rules.d/50-pcprep-vps.rules")
 DEBSUMS = Path("/etc/default/debsums")
 
 
+def recovery_note(backup, line):
+    with (backup / "host-recovery.txt").open("a") as notes:
+        print(line, file=notes)
+
+
+def record_change(backup, message):
+    print(message)
+    with (backup / "host-changes.txt").open("a") as summary:
+        print(message, file=summary)
+
+
 def install_config(backup, dest, data, *, package_file=False, mode=0o644):
     """Snapshot the original even on a rerun so a failed verification can restore it."""
     if dest.is_symlink():
@@ -29,13 +40,19 @@ def install_config(backup, dest, data, *, package_file=False, mode=0o644):
         old = dest.read_text()
         if not package_file and old.splitlines()[:1] != data.splitlines()[:1]:
             raise ValueError(f"Operator-owned file at {dest}. Review it before rerunning.")
-        shutil.copy2(dest, backup / (dest.name + ".before"))
+        original = backup / (dest.name + ".before")
+        shutil.copy2(dest, original)
+        print(f"Backed up {dest} to {original}.")
         stat = dest.stat()
         if old == data and stat.st_mode & 0o777 == mode and stat.st_uid == os.geteuid():
             print(f"Already configured: {dest}")
             return
+        undo = ["sudo", "cp", "-p", "--", str(original), str(dest)]
+    else:
+        undo = ["sudo", "rm", "--", str(dest)]
+    recovery_note(backup, f"To restore the previous configuration of {dest}:\n  {shlex.join(undo)}")
     write(dest, data, mode)
-    print(f"Installed {dest}")
+    record_change(backup, f"Installed {dest}")
 
 
 def restore_config(backup, dest):
@@ -44,7 +61,7 @@ def restore_config(backup, dest):
         write(dest, old.read_text(), old.stat().st_mode & 0o777)
     else:
         dest.unlink(missing_ok=True)
-    print(f"Restored previous configuration for {dest}.")
+    record_change(backup, f"Restored previous configuration for {dest}.")
 
 
 def unit_state(unit):
@@ -115,6 +132,10 @@ def services(backup):
                 continue
         print(f"Stopping and masking {' '.join(present)} on this {vm.stdout.strip()} VM.")
         for unit in present:
+            state = states[unit]
+            recovery_note(backup, f"{unit} was {state['UnitFileState']} and {state['ActiveState']}. "
+                          f"To remove the new mask: sudo systemctl unmask {unit}. "
+                          "Restore enablement and activity according to unit-states.txt.")
             if states[unit]["UnitFileState"] in ("enabled", "enabled-runtime"):
                 run("systemctl", "disable", unit)
         run("systemctl", "mask", "--now", *present)
@@ -122,7 +143,7 @@ def services(backup):
             state = unit_state(unit)
             if state["UnitFileState"] != "masked" or state["ActiveState"] != "inactive":
                 raise ValueError(f"{unit} did not stop and mask: {state}")
-            print(f"Verified stopped and masked: {unit}")
+            record_change(backup, f"Stopped and masked {unit}.")
 
 
 def sysctl_policy(proc):
@@ -214,11 +235,17 @@ def sysctls(backup, verify_only=False):
                  if actual != expected]
         if drift:
             raise ValueError("Kernel settings differ after UFW activation: " + ", ".join(drift))
-        print(f"Verified {len(previous)} live kernel settings with UFW active.")
+        print(f"Verified {len(previous)} live kernel settings after the access phase.")
         return
     # Slash notation also handles interface names containing dots. The boot-time
     # globs cover future interfaces. Never replay unrelated site sysctl files.
     install_config(backup, SYSCTL, "\n".join([*lines, ""]))
+    originals = [f"{path.relative_to(PROC_SYS).as_posix()} = {old}"
+                 for path, (old, value) in previous.items() if old != value]
+    if originals:
+        original = backup / "sysctl-live.before"
+        write(original, "\n".join(originals) + "\n")
+        recovery_note(backup, f"To restore the previous live kernel values:\n  sudo sysctl -p {shlex.quote(str(original))}")
     changed = []
     try:
         for path, (old, value) in previous.items():
@@ -236,6 +263,8 @@ def sysctls(backup, verify_only=False):
         restore_config(backup, SYSCTL)
         raise
     print(f"Verified {len(previous)} live kernel settings ({len(changed)} changed).")
+    if changed:
+        record_change(backup, f"Applied {len(changed)} live kernel settings.")
 
 
 def ssh_accounts(admin):
@@ -259,16 +288,18 @@ def ssh_permissions(admin):
                             "/bin/bash", "-s"], stdin=script, check=True)
 
 
-def audit_rules(admin, port):
+def audit_rules(admin, port=None):
     watches = {"/etc/passwd": "identity", "/etc/shadow": "identity", "/etc/group": "identity",
                "/etc/sudoers": "sudoers", "/etc/sudoers.d": "sudoers", "/etc/ssh/sshd_config": "sshd",
                "/etc/ssh/sshd_config.d": "sshd", "/etc/cron.d": "cron", "/var/spool/cron": "cron",
                "/etc/systemd/system": "systemd", "/etc/ld.so.preload": "preload", "/etc/pam.d": "pam"}
     accounts = ssh_accounts(admin)
     directories = {Path(a.pw_dir) / ".ssh" for a in accounts}
-    keys = {p for a in accounts for p in authorized_key_paths(a, connection_config(a.pw_name, port))
+    keys = {p for a in accounts if port for p in authorized_key_paths(a, connection_config(a.pw_name, port))
             if not any(p.is_relative_to(d) for d in directories)}
     optional = {"/etc/ld.so.preload"}
+    if port is None:
+        optional.update(("/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d"))
     for path in sorted(directories | keys):
         watches.setdefault(str(path), "ssh_keys")
         optional.add(str(path))
@@ -333,7 +364,7 @@ def ready_audit_daemon():
     raise ValueError("Timed out waiting for audit-rules.service to finish loading the distribution rules.")
 
 
-def audit(backup, admin, port):
+def audit(backup, admin, port=None):
     ready_audit_daemon()
     status = dict(line.split()[:2] for line in run("auditctl", "-s", capture=True).splitlines() if line.strip())
     if status.get("enabled") not in ("1", "2") or int(status.get("pid", 0)) <= 0:
