@@ -109,7 +109,8 @@ checked against a SHA-256, so a different Miniconda or Zellij version also needs
 Run these steps from the non-root account you use to administer the VPS.
 
 1. **Log in with an SSH key** as your regular admin user and run `bash ubuntu/prepare_new_vps.sh`
-   in that terminal. It creates `sy_agent`, `sy_dev` and `sy_deploy`, configures swap
+   in that terminal. At the reminder, read `learnings/vps_setup.md` and press any key
+   to continue. Setup creates `sy_agent`, `sy_dev` and `sy_deploy`, configures swap
    and persistent logs, runs the server package setup, and upgrades the installed packages.
 2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
    with sudo. It inspects local ingress and selects Tailscale or direct SSH

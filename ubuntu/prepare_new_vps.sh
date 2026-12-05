@@ -5,16 +5,23 @@
 # persistent journal, starts Tailscale at boot by default, and upgrades packages.
 # An online run finishes with hardening, a security report, and interactive GitHub setup.
 set -euo pipefail
+if [[ $(id -u) == 0 ]]; then
+    echo "Run prepare_new_vps.sh as your regular user, without sudo." >&2
+    exit 1
+fi
+printf 'Before setting up this VPS, read learnings/vps_setup.md.\nPress any key to continue... ' >&2
+if ! IFS= read -r -n 1 _; then
+    printf '\nNo key received. VPS setup stopped.\n' >&2
+    exit 1
+fi
+printf '\n' >&2
+
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export INSTALL_CUDA=0 INSTALL_PYTORCH=0 INSTALL_AZURE_CLI=0 INSTALL_WORKSTATION_PACKAGES=0
 export START_TAILSCALE_AT_BOOT=${START_TAILSCALE_AT_BOOT:-1}
 export INSTALL_SERVER_PACKAGES=${INSTALL_SERVER_PACKAGES:-1}
 # shellcheck source=ubuntu/bootstrap_options.sh
 source "$script_dir/bootstrap_options.sh"
-if [[ $(id -u) == 0 ]]; then
-    echo "Run prepare_new_vps.sh as your regular user, without sudo." >&2
-    exit 1
-fi
 select_network_mode
 if [[ $NO_NET == 0 ]]; then
     echo "After package setup, this session will run VPS hardening, the security report, and interactive GitHub setup."

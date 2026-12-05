@@ -53,11 +53,33 @@ exec "$@"
         file.write_text("#!/bin/bash\n" + body + "\n")
         file.chmod(0o755)
 
-    def prepare(self, stdin="", **env):
+    def prepare(self, stdin="\n", **env):
         self.log.write_text("")
         proc = subprocess.run(["bash", self.root / "prepare_new_vps.sh"], input=stdin, text=True,
                               capture_output=True, env=self.env | env, timeout=10)
         return proc.returncode, proc.stdout + proc.stderr, self.log.read_text().splitlines()
+
+    def test_guide_stops_on_eof_before_network_detection_or_setup(self):
+        code, output, calls = self.prepare("", NO_NET="")
+        self.assertEqual((code, calls), (1, []), output)
+        self.assertIn("learnings/vps_setup.md", output)
+        self.assertIn("No key received", output)
+        self.assertNotIn("Checking Internet connection", output)
+
+    def test_guide_accepts_a_single_terminal_key_without_enter(self):
+        import pty
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        os.write(master, b"x")
+        proc = subprocess.run(["bash", self.root / "prepare_new_vps.sh"], stdin=slave,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              env=self.env, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertLess(proc.stdout.index("learnings/vps_setup.md"), proc.stdout.index("Press any key"))
+        self.assertLess(proc.stdout.index("Press any key"), proc.stdout.index("After package setup"))
+        self.assertEqual(self.log.read_text().splitlines(), self.order)
 
     def test_online_order_accounts_and_findings(self):
         for harden, report, expected in ((0, 0, 0), (0, 1, 1), (0, 2, 2), (0, 3, 3),
@@ -92,10 +114,10 @@ exec "$@"
     def test_detected_offline_decision_is_shared_with_the_base_setup(self):
         for name in ("curl", "nc", "git"):
             self.stub(name, "exit 1")
-        code, output, calls = self.prepare("y\n", NO_NET="")
+        code, output, calls = self.prepare("\ny\n", NO_NET="")
         self.assertEqual((code, calls), (0, self.order[:3]), output)
         self.assertIn("boot=1 offline=1", output)
-        code, _, calls = self.prepare("n\n", NO_NET="")
+        code, _, calls = self.prepare("\nn\n", NO_NET="")
         self.assertEqual((code, calls), (1, []))
 
     @unittest.skipIf(getattr(os, "geteuid", lambda: 0)() == 0, "Git setup requires a regular user")
