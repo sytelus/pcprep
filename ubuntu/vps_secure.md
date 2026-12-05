@@ -96,7 +96,6 @@ Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
 Unattended-Upgrade::Automatic-Reboot-Time "10:00";     # UTC; pick a quiet hour
-Unattended-Upgrade::Origins-Pattern { "origin=Tailscale"; };  # 3rd-party repos you trust
 ```
 
 ```bash
@@ -229,35 +228,31 @@ to dev ports on the VPS without SSH forwarding (section 2).
 
 ### 8.1 Install on the VPS
 
+VPS preparation installs the stable APT package and starts `tailscaled` at boot by
+default. Both preparation scripts allow unattended updates from the Tailscale
+repository, including when `START_TAILSCALE_AT_BOOT=0`. For a standalone install,
+run this from the repo root:
+
 ```bash
-C=$(lsb_release -cs)    # release codename, e.g. resolute
-curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/$C.noarmor.gpg | sudo tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
-curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/$C.tailscale-keyring.list | sudo tee /etc/apt/sources.list.d/tailscale.list
-sudo apt update && sudo apt install tailscale
-systemctl is-enabled tailscaled          # should be "enabled" so it starts at boot
-```
-
-Let unattended-upgrades keep it patched, since it's now internet-facing. In
-`/etc/apt/apt.conf.d/52unattended-upgrades-local`:
-
-```conf
-Unattended-Upgrade::Origins-Pattern { "origin=Tailscale"; };
+bash ubuntu/install_tailscale.sh --boot 1
 ```
 
 ### 8.2 Join the VPS to your tailnet
 
 ```bash
-sudo tailscale up --hostname=vps       # prints a login URL; open it and approve the machine
-tailscale ip -4                        # 100.x.y.z (stable tailnet address)
-tailscale status                       # lists the devices on your tailnet
+bash ubuntu/vps_tailscale_join.sh
 ```
+
+Press Enter for the machine's hostname or enter your preferred name. Follow the
+login link, then use the name and addresses printed for this device. The script
+checks MagicDNS and device key expiry. An optional `TS_API_TOKEN` lets it apply
+and verify the settings through the API. Otherwise follow its admin-console steps.
 
 ### 8.3 Settings in the Tailscale admin console (login.tailscale.com)
 
 - **DNS → MagicDNS: on.** You can then use `ssh user@vps` instead of the 100.x address.
-- **Machines → vps → ⋯ → Disable key expiry.** Otherwise the VPS drops off the tailnet every
-  180 days until you re-authenticate it. If SSH is only reachable over Tailscale, that
-  means a trip to rescue mode.
+- **Machines → your VPS → ⋯ → Disable key expiry.** An expiring key can disconnect
+  the VPS when it reaches the expiry interval configured for your tailnet.
 - **Turn on 2FA on the account you sign in to Tailscale with.** Anyone with that account can
   join your tailnet.
 - *(Optional)* **Access controls:** by default every device on your tailnet can reach every

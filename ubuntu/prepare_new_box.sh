@@ -136,6 +136,7 @@ start_run_audit() {
     printf 'config.INSTALL_CUDA=%s\n' "$INSTALL_CUDA"
     printf 'config.INSTALL_AZURE_CLI=%s\n' "$INSTALL_AZURE_CLI"
     printf 'config.INSTALL_WORKSTATION_PACKAGES=%s\n' "$INSTALL_WORKSTATION_PACKAGES"
+    printf 'config.START_TAILSCALE_AT_BOOT=%s\n' "$START_TAILSCALE_AT_BOOT"
     printf 'config.CUDA_VERSION=%s\n' "$CUDA_VERSION"
     printf 'config.INSTALL_PYTORCH=%s\n' "$INSTALL_PYTORCH"
     printf 'config.PYTHON_VERSION=%s\n' "$PYTHON_VERSION"
@@ -244,9 +245,16 @@ configure_wsl_git() {
 configure_wsl_tailscale() {
     local win_tailscale="/mnt/c/Program Files/Tailscale/tailscale.exe"
     local tailscale_alias='alias tailscale="/mnt/c/Program\ Files/Tailscale/tailscale.exe"'
+    local shell_rc
 
     if command -v tailscale >/dev/null 2>&1; then
-        echo "A native WSL Tailscale CLI is already installed; leaving it unchanged."
+        for shell_rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+            if [[ -f $shell_rc ]] && grep -Fxq -- "$tailscale_alias" "$shell_rc"; then
+                sed --follow-symlinks -i '\|^alias tailscale="/mnt/c/Program\\ Files/Tailscale/tailscale\.exe"$|d' "$shell_rc"
+                echo "Removed pcprep's Windows Tailscale alias from $shell_rc."
+            fi
+        done
+        echo "Found the native WSL Tailscale client."
         return 0
     fi
     if ! windows_interop_available || [ ! -f "$win_tailscale" ]; then
@@ -548,6 +556,7 @@ if ! command -v git >/dev/null 2>&1 && [ "$NO_NET" = "0" ]; then
 fi
 bash gitconfig.sh
 bash min_system.sh
+bash install_tailscale.sh --boot "$START_TAILSCALE_AT_BOOT"
 
 if [ "$IS_WSL" = "1" ]; then
     configure_wsl_git
@@ -579,11 +588,11 @@ fi
 bash extra_install.sh
 
 if [[ $NO_NET != 0 ]]; then
-    echo "Offline setup: Ubuntu security updates were not verified."
+    echo "Offline setup: Ubuntu and Tailscale automatic updates were not verified. Rerun online to check them."
 elif [[ ! -d /run/systemd/system ]]; then
-    echo "No running systemd: Ubuntu automatic security updates were not verified."
+    echo "No running systemd: Ubuntu and Tailscale automatic update timers could not be verified."
 else
-    /usr/bin/python3 -I "$SCRIPT_DIR/verify_security_updates.py"
+    /usr/bin/python3 -I "$SCRIPT_DIR/verify_security_updates.py" --tailscale-policy "$SCRIPT_DIR/52pcprep-tailscale-updates"
 fi
 
 bash install_miniconda.sh

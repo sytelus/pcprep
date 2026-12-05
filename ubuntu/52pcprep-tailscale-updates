@@ -1,0 +1,4 @@
+// Permit unattended upgrades from the signed Tailscale package repository.
+Unattended-Upgrade::Origins-Pattern {
+    "site=pkgs.tailscale.com,origin=Tailscale";
+};

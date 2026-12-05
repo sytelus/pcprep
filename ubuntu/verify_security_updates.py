@@ -11,8 +11,8 @@ import sys
 from pathlib import Path
 
 
-def verify_vps_policy(apt_pkg, path):
-    """Compare effective scalars and list entries with the policy the VPS installer just wrote."""
+def verify_apt_policy(apt_pkg, path):
+    """Compare effective scalars and list entries with a policy installed by pcprep."""
     expected = apt_pkg.Configuration()
     apt_pkg.read_config_file(expected, path)
     for key in dict.fromkeys(expected.keys()):
@@ -25,10 +25,32 @@ def verify_vps_policy(apt_pkg, path):
             actual = apt_pkg.config.find(key)
             if actual.lower() != value.lower():
                 sys.exit(f"APT overrides {key}: expected {value!r}, got {actual!r}.")
-    print("Verified effective VPS APT intervals, cleanup, reboot settings and repository patterns.")
+    print(f"Verified APT is applying the settings in {Path(path).name}.")
 
 
-def main(vps_policy=None):
+def verify_tailscale(apt_pkg, cache, policy, allowed):
+    blacklist = apt_pkg.config.value_list("Unattended-Upgrade::Package-Blacklist")
+    whitelist = apt_pkg.config.value_list("Unattended-Upgrade::Package-Whitelist")
+    if policy["is_pkgname_in_blacklist"]("tailscale", blacklist):
+        sys.exit("Unattended-Upgrade::Package-Blacklist excludes tailscale.")
+    if not policy["is_pkgname_in_whitelist"]("tailscale", whitelist):
+        sys.exit("Unattended-Upgrade::Package-Whitelist excludes tailscale.")
+    if "tailscale" not in cache or cache["tailscale"].current_ver is None:
+        print("Tailscale's update rule is ready for a future APT installation.")
+        return
+    package = cache["tailscale"]
+    if package.selected_state == apt_pkg.SELSTATE_HOLD:
+        sys.exit("The tailscale package is on hold. Automatic updates cannot install newer versions.")
+    candidate = apt_pkg.DepCache(cache).get_candidate_ver(package)
+    if not candidate or not any(
+        index.site == "pkgs.tailscale.com" and index.origin == "Tailscale"
+        and policy["is_allowed_origin"](index, allowed) for index, _ in candidate.file_list
+    ):
+        sys.exit("No eligible tailscale APT candidate from pkgs.tailscale.com. Check its repository and APT pins.")
+    print(f"Tailscale {candidate.ver_str} is eligible for unattended upgrades from pkgs.tailscale.com.")
+
+
+def main(vps_policy=None, tailscale_policy=None):
     release = platform.freedesktop_os_release()
     if release.get("ID") != "ubuntu":
         sys.exit("This check requires Ubuntu.")
@@ -41,8 +63,9 @@ def main(vps_policy=None):
     except ImportError:
         sys.exit("Install python3-apt and run this check with /usr/bin/python3.")
     apt_pkg.init()
-    if vps_policy:
-        verify_vps_policy(apt_pkg, vps_policy)
+    for path in (vps_policy, tailscale_policy):
+        if path:
+            verify_apt_policy(apt_pkg, path)
     if not apt_pkg.config.find_b("APT::Periodic::Enable", True):
         sys.exit("APT::Periodic::Enable disables automatic updates.")
     for setting in ("Update-Package-Lists", "Unattended-Upgrade"):
@@ -81,6 +104,8 @@ def main(vps_policy=None):
         for index in cache.file_list
     ):
         sys.exit(f"APT has no eligible Ubuntu {security_archive} index for unattended upgrades.")
+    if tailscale_policy:
+        verify_tailscale(apt_pkg, cache, policy, allowed)
 
     subprocess.run([*sudo, updater, "--dry-run", "--verbose"], check=True)
     print(f"Ubuntu automatic security updates verified for {security_archive} (dry run).")
@@ -90,7 +115,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vps-policy", metavar="APT_FILE",
                         help="also check effective APT settings against the given VPS policy file")
+    parser.add_argument("--tailscale-policy", metavar="APT_FILE",
+                        help="check the Tailscale origin policy and the installed package's upgrade eligibility")
     try:
-        main(parser.parse_args().vps_policy)
+        args = parser.parse_args()
+        main(args.vps_policy, args.tailscale_policy)
     except (OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"Security update verification failed: {error}")

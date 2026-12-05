@@ -31,6 +31,7 @@ It then runs, in order:
 cp_dotfiles.sh      shell, SSH, editor and agent settings
 gitconfig.sh        Git identity and defaults
 min_system.sh       core packages and build tools
+install_tailscale.sh  Tailscale update policy and boot startup
 (CUDA or WSL extras, when they apply)
 extra_install.sh    everyday command-line tools
                     a check that automatic security updates work
@@ -45,6 +46,7 @@ install_miniconda.sh, then Python packages, Node.js, Codex and Claude Code
 | `INSTALL_PYTORCH` | `1` | PyTorch, TorchVision, Keras and Lightning. Without an NVIDIA driver you get the CPU build. |
 | `INSTALL_AZURE_CLI` | `0` | `1` installs Azure CLI and AzCopy |
 | `INSTALL_WORKSTATION_PACKAGES` | `1` | Desktop, media and hardware packages a server doesn't need, such as X11 libraries, `ffmpeg`, `nmap`, FUSE filesystems, sensors and fonts |
+| `START_TAILSCALE_AT_BOOT` | `0` (VPS `1`) | `1` installs the stable APT package if needed and enables and starts `tailscaled`. `0` skips a fresh install and disables boot startup for an installed APT client. A running connection stays up. |
 | `INSTALL_FUN_PACKAGES` | `0` | Novelties such as `cowsay` and `cmatrix` |
 | `NO_NET` | detected | `1` takes the offline path |
 
@@ -82,6 +84,10 @@ checked against a SHA-256, so a different Miniconda or Zellij version also needs
   setup confirms that they are on and simulates one, and stops if that fails. To
   run only the check, which installs nothing: `/usr/bin/python3 -I
   ubuntu/verify_security_updates.py`
+- **Tailscale gets automatic APT updates with either boot setting.** Both setup
+  scripts allow updates from Tailscale's package repository and check eligibility
+  for an installed native package. In WSL, Windows manages its own Tailscale
+  installation. Offline setup reports which checks need an online rerun.
 - **Anaconda's Terms of Service** for its default channels are accepted for you,
   so review [Anaconda's terms](https://www.anaconda.com/legal) first. A working
   Miniconda from an earlier run is kept.
@@ -112,6 +118,22 @@ agents:
    minutes. The timer restores the previous SSH and firewall configuration if
    confirmation expires. An identical rerun verifies access without starting a timer.
 
+### Join the VPS to Tailscale
+
+Boot startup runs the daemon. To enroll the VPS, run `bash ubuntu/vps_tailscale_join.sh`
+as your regular user. Press Enter to use the machine's short hostname, or enter a
+different name. On first login, open the URL that Tailscale prints. On reruns, the
+script keeps the profile's other settings. It prints the assigned name and IPs.
+
+To let the script finish both admin settings, supply an existing Tailscale API
+access token in the `TS_API_TOKEN` environment variable for the join command.
+The token needs permission to change DNS for this tailnet and key expiry for
+this device (OAuth scopes `dns` and `devices:core`). The script enables MagicDNS
+for the whole tailnet and disables key expiry only for the VPS. It verifies each
+change. Without sufficient access, it prints the exact console steps. Exit `0`
+means verified, `1` means the join or connection check failed, and `2` means
+the VPS is connected with admin steps remaining. [Tailscale API](https://tailscale.com/api)
+
 ### Your SSH key comes first
 
 After hardening, the server accepts only SSH keys, not passwords. It reads the
@@ -141,7 +163,8 @@ Accounts that already exist are left alone.
 
 The accounts start without the toolchain. To give one the toolchain, log in as
 that account, clone this repository and run `bash ubuntu/prepare_new_box.sh`
-with the same switches.
+with the same switches. Include `START_TAILSCALE_AT_BOOT=1` if the VPS should
+continue starting Tailscale at boot. The service setting applies to the whole VPS.
 
 ### What hardening does
 

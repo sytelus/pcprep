@@ -20,9 +20,9 @@ HOME="$TEST_ROOT/home" PCPREP_SKIP_PROCESS_KILL=1 USER="${USER:-pcprep}" \
 
 # Exercise the actual pip and system package selection without installing anything.
 (
-  unset INSTALL_CUDA INSTALL_AZURE_CLI
+  unset INSTALL_CUDA INSTALL_AZURE_CLI START_TAILSCALE_AT_BOOT
   source "$SCRIPT_DIR/bootstrap_options.sh"
-  [[ $INSTALL_CUDA == 0 && $INSTALL_AZURE_CLI == 0 ]]
+  [[ $INSTALL_CUDA == 0 && $INSTALL_AZURE_CLI == 0 && $START_TAILSCALE_AT_BOOT == 0 ]]
   export PACKAGE_LOG="$TEST_ROOT/packages"
   cat > "$TEST_ROOT/record-python" <<'SH'
 #!/usr/bin/env bash
@@ -206,6 +206,19 @@ cuda_26_output=$(PATH="$cuda_fixture_bin:$PATH" \
   bash "$SCRIPT_DIR/install_cuda.sh" --check)
 grep -Fq 'cuda-toolkit-13-3' <<< "$cuda_26_output"
 
+# A previous WSL run may have installed a Windows alias before native Tailscale.
+(
+  source <(sed -n '/^configure_wsl_tailscale()/,/^}/p' "$SCRIPT_DIR/prepare_new_box.sh")
+  HOME="$TEST_ROOT/wsl-tailscale"
+  mkdir -p "$HOME"
+  tailscale() { :; }
+  printf '%s\n' 'alias tailscale="/mnt/c/Program\ Files/Tailscale/tailscale.exe"' \
+    'alias myvpn="tailscale status"' > "$HOME/.bashrc"
+  ln -s .bashrc "$HOME/.zshrc"
+  configure_wsl_tailscale
+  [[ -L $HOME/.zshrc && $(cat "$HOME/.bashrc") == 'alias myvpn="tailscale status"' ]]
+)
+
 # Exercise the startup identity collector without sourcing the orchestrator's
 # executable main section. Blank answers accept existing global Git values.
 # Explicit environment values must also support a completely closed stdin.
@@ -378,6 +391,7 @@ run_audit_failure_fixture() (
   INSTALL_CUDA=0
   INSTALL_AZURE_CLI=0
   INSTALL_WORKSTATION_PACKAGES=1
+  START_TAILSCALE_AT_BOOT=0
   CUDA_VERSION=13.2
   INSTALL_PYTORCH=1
   PYTHON_VERSION=3.14
@@ -412,6 +426,7 @@ audit_log=${audit_logs[0]}
 grep -Fqx 'event=run_started' "$audit_log"
 grep -Fqx 'config.INSTALL_AZURE_CLI=0' "$audit_log"
 grep -Fqx 'config.INSTALL_WORKSTATION_PACKAGES=1' "$audit_log"
+grep -Fqx 'config.START_TAILSCALE_AT_BOOT=0' "$audit_log"
 grep -Fqx 'isolated-audit-test-marker' "$audit_log"
 grep -Fqx 'event=run_finished' "$audit_log"
 grep -Fqx 'result=failed' "$audit_log"

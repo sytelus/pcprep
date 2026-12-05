@@ -75,14 +75,45 @@ class SecurityUpdatesTest(unittest.TestCase):
         policy.value_list.return_value = ["site=example"]
         self.apt.config.find.return_value = "true"
         self.apt.config.value_list.return_value = ["site=example", "site=operator"]
-        verify.verify_vps_policy(self.apt, "managed.conf")
+        verify.verify_apt_policy(self.apt, "managed.conf")
         self.apt.config.find.return_value = "false"
         with self.assertRaisesRegex(SystemExit, "Remove-Unused-Dependencies"):
-            verify.verify_vps_policy(self.apt, "managed.conf")
+            verify.verify_apt_policy(self.apt, "managed.conf")
         self.apt.config.find.return_value = "true"
         self.apt.config.value_list.return_value = ["site=operator"]
         with self.assertRaisesRegex(SystemExit, "Missing entries"):
-            verify.verify_vps_policy(self.apt, "managed.conf")
+            verify.verify_apt_policy(self.apt, "managed.conf")
+
+    def test_tailscale_candidate_must_be_upgradable_from_an_allowed_vendor_index(self):
+        pkg = SimpleNamespace(current_ver="1", selected_state=0)
+        index = SimpleNamespace(origin="Tailscale", site="pkgs.tailscale.com")
+        candidate = SimpleNamespace(ver_str="2", file_list=[(index, 0)])
+        self.apt.DepCache.return_value.get_candidate_ver.return_value = candidate
+        self.apt.SELSTATE_HOLD = 2
+        policy = {"is_allowed_origin": self.allowed, "is_pkgname_in_blacklist": Mock(return_value=False),
+                  "is_pkgname_in_whitelist": Mock(return_value=True)}
+
+        def check():
+            verify.verify_tailscale(self.apt, {"tailscale": pkg}, policy, ["vendor"])
+
+        check()
+        self.allowed.assert_called_once_with(index, ["vendor"])
+        verify.verify_tailscale(self.apt, {}, policy, ["vendor"])  # boot off, no native installation
+        for site, allowed in (("elsewhere", True), ("pkgs.tailscale.com", False)):
+            index.site = site
+            self.allowed.return_value = allowed
+            with self.assertRaisesRegex(SystemExit, "No eligible tailscale"):
+                check()
+        pkg.selected_state = 2
+        with self.assertRaisesRegex(SystemExit, "on hold"):
+            check()
+        policy["is_pkgname_in_blacklist"].return_value = True
+        with self.assertRaisesRegex(SystemExit, "Blacklist"):
+            check()
+        policy["is_pkgname_in_blacklist"].return_value = False
+        policy["is_pkgname_in_whitelist"].return_value = False
+        with self.assertRaisesRegex(SystemExit, "Whitelist"):
+            check()
 
     def test_a_failed_timer_index_refresh_or_simulation_fails_the_check(self):
         for position in range(8):

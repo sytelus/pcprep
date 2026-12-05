@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Prepare an Ubuntu VPS for web hosting and agent development. Run as your
 # regular user. This skips CUDA, PyTorch, Azure tools and workstation-only
-# packages, adds the sy_agent, sy_dev and sy_deploy accounts first, and
-# upgrades all installed packages at the end.
+# packages, adds the sy_agent, sy_dev and sy_deploy accounts first, starts
+# Tailscale at boot by default, and upgrades all installed packages at the end.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 export INSTALL_CUDA=0 INSTALL_PYTORCH=0 INSTALL_AZURE_CLI=0 INSTALL_WORKSTATION_PACKAGES=0
+export START_TAILSCALE_AT_BOOT=${START_TAILSCALE_AT_BOOT:-1}
 if [[ $(id -u) == 0 ]]; then
     echo "Run prepare_new_vps.sh as your regular user, without sudo." >&2
     exit 1
@@ -16,9 +17,8 @@ sudo bash -- "$script_dir/add_vps_users.sh" || users_status=$?
 (( users_status == 0 || users_status == 2 )) || exit "$users_status"
 bash -- "$script_dir/prepare_new_box.sh" "$@"
 
-# A provider image is often weeks behind, and automatic updates later install
-# only security fixes, so upgrade everything once. Keep config files that were
-# changed on this server, such as sshd_config.
+# A provider image is often weeks behind. Upgrade all packages once, including
+# those outside the unattended-upgrades policy. Keep local configuration files.
 if [[ ${NO_NET:-0} != 1 ]]; then
     echo "Upgrading the installed packages."
     sudo apt-get update
