@@ -81,7 +81,7 @@ if command -v fail2ban-client >/dev/null &&
     ! grep -qsF '100.64.0.0/10' -- "$f2b_dir"/jail.local "$f2b_dir"/jail.d/*; then
     cat <<'EOF'
 RECOMMENDED: Fail2ban is installed. Exempt Tailscale addresses so a few failed logins
-from your own devices can't ban them. Run:
+from your own devices can't ban them. vps_harden.sh sets this by default; otherwise run:
   printf '[sshd]\nignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local && sudo systemctl try-reload-or-restart fail2ban
 EOF
 fi

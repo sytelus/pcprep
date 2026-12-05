@@ -217,6 +217,10 @@ if [[ $backend == openssh ]]; then
     begin "Configure and verify Fail2ban"
     jail=/etc/fail2ban/jail.d/90-pcprep.local
     # Scope the thresholds to the SSH jail. The recidive choice also supersedes an old jail.local.
+    # Never ban loopback or Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48): only your
+    # own approved devices get those, and a ban could cut off SSH when it is tailnet-only.
+    # 10 failures (any kind: wrong key, password or user) in 10 minutes earn a 1-hour ban.
+    ignoreip_default='127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48'
     cat >"$backup/jails" <<EOF
 # Managed by pcprep vps_setup.sh
 [sshd]
@@ -224,8 +228,8 @@ enabled = true
 backend = systemd
 journalmatch = _SYSTEMD_UNIT=ssh.service + _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth
 port = $port
-ignoreip = ${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}
-maxretry = ${FAIL2BAN_MAXRETRY:-5}
+ignoreip = ${FAIL2BAN_IGNOREIP:-$ignoreip_default}
+maxretry = ${FAIL2BAN_MAXRETRY:-10}
 findtime = ${FAIL2BAN_FINDTIME:-600}
 bantime = ${FAIL2BAN_BANTIME:-3600}
 
@@ -237,7 +241,7 @@ EOF
 backend = polling
 logpath = /var/log/fail2ban.log
 banaction = %(banaction_allports)s
-ignoreip = ${FAIL2BAN_IGNOREIP:-127.0.0.1/8 ::1}
+ignoreip = ${FAIL2BAN_IGNOREIP:-$ignoreip_default}
 maxretry = ${FAIL2BAN_RECIDIVE_MAXRETRY:-5}
 findtime = ${FAIL2BAN_RECIDIVE_FINDTIME:-86400}
 bantime = ${FAIL2BAN_RECIDIVE_BANTIME:-604800}

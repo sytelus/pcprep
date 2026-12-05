@@ -131,10 +131,11 @@ as your regular user. Press Enter to use the machine's short hostname, or enter 
 different name. On first login, open the URL that Tailscale prints. On reruns, the
 script keeps the profile's other settings. It prints the assigned name and IPs.
 
-When fail2ban is installed, `install_tailscale.sh` recommends exempting Tailscale
-addresses, so a few failed logins from your own device can't ban it. The file sorts
-after `90-pcprep.local`, so it overrides that file's `ignoreip` and survives
-hardening reruns:
+`vps_harden.sh` exempts Tailscale addresses from fail2ban by default. On other
+machines with fail2ban, `install_tailscale.sh` recommends exempting them, so a
+few failed logins from your own device can't ban it. The file sorts after
+`90-pcprep.local`, so it overrides that file's `ignoreip` and survives hardening
+reruns:
 
 ```bash
 printf '[sshd]\nignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local && sudo systemctl try-reload-or-restart fail2ban
@@ -210,8 +211,10 @@ lists completed phases, findings, the private log and backups at exit.
 - **Firewall.** Automatic detection checks the current login, Tailscale, UFW,
   listening TCP/UDP sockets and local Docker publications before choosing access policy.
   Hosting-provider firewalls and Tailscale access policies are managed separately.
-- **Fail2ban** bans an address for an hour after 5 failed SSH logins within 10
-  minutes.
+- **Fail2ban** bans an address for an hour after 10 failed SSH logins within 10
+  minutes. It never bans loopback or Tailscale addresses (`100.64.0.0/10`,
+  `fd7a:115c:a1e0::/48`), so your own tailnet devices can't lock themselves out.
+  Override with `FAIL2BAN_IGNOREIP` and `FAIL2BAN_MAXRETRY`.
 - **Updates** install daily. Unattended upgrades remove unused kernels and
   dependencies. By default a required reboot happens at 03:30 server time, even
   with users logged in. Cloudflared, Caddy and GitHub CLI also update once their
