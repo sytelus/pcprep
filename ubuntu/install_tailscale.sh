@@ -72,6 +72,20 @@ else
 fi
 tailscale version
 
+# Fail2ban bans by source address. Once SSH arrives over Tailscale, a few failed
+# logins from your own device would ban its tailnet address. A jail.d file read
+# after pcprep's 90-pcprep.local wins, so the exemption survives hardening reruns.
+# PCPREP_FAIL2BAN_DIR lets tests use a fixture instead of /etc/fail2ban.
+f2b_dir=${PCPREP_FAIL2BAN_DIR:-/etc/fail2ban}
+if command -v fail2ban-client >/dev/null &&
+    ! grep -qsF '100.64.0.0/10' -- "$f2b_dir"/jail.local "$f2b_dir"/jail.d/*; then
+    cat <<'EOF'
+RECOMMENDED: Fail2ban is installed. Exempt Tailscale addresses so a few failed logins
+from your own devices can't ban them. Run:
+  printf '[sshd]\nignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local && sudo systemctl try-reload-or-restart fail2ban
+EOF
+fi
+
 case $boot in
     1)
         echo "Starting tailscaled now and enabling it at each boot."

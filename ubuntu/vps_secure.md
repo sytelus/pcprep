@@ -349,7 +349,9 @@ tailscale ping vps                          # "via <ip>:41641" = direct; "via DE
   sshd itself to listen only on the tailnet address, set `ListenAddress 100.x.y.z` in the sshd
   drop-in. sshd then won't start if `tailscaled` isn't up yet at boot, so only do this
   with rescue access confirmed.
-- fail2ban keeps running but will see almost nothing. That's expected.
+- fail2ban keeps running but will see almost nothing. That's expected. Exempt your
+  tailnet so failed logins from your own devices can't ban them:
+  `printf '[sshd]\nignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local && sudo systemctl try-reload-or-restart fail2ban`
 - To open public SSH again temporarily (e.g. from the KVM console): `sudo ufw allow 22/tcp`.
 - `ubuntu/vps_sec_check.sh --only access` checks this whole setup and raises a
   CRITICAL lockout risk if any part of the Tailscale path would fail after a reboot.

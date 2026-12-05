@@ -1,6 +1,7 @@
 """Exercise the Ubuntu Tailscale entry points with local package, service and login fixtures."""
 
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -83,6 +84,24 @@ esac""")
         code, output, _ = self.script("install_tailscale.sh", "--boot", "1", NO_NET="1", PACKAGE_STATE="absent")
         self.assertNotEqual(code, 0, output)
         self.assertIn("Rerun online", output)
+
+    def test_recommends_a_fail2ban_tailnet_exemption_once_fail2ban_is_installed(self):
+        jails = self.root / "f2b" / "jail.d"
+        jails.mkdir(parents=True)
+        (jails / "90-pcprep.local").write_text("[sshd]\nignoreip = 127.0.0.1/8 ::1\n")
+        f2b = {"PCPREP_FAIL2BAN_DIR": str(self.root / "f2b"), "NO_NET": "1"}
+        code, output, _ = self.script("install_tailscale.sh", "--boot", "1", **f2b)
+        self.assertEqual(code, 0, output)
+        if not shutil.which("fail2ban-client"):
+            self.assertNotIn("RECOMMENDED", output)  # fail2ban is not installed
+        self.stub("fail2ban-client", ":")
+        code, output, _ = self.script("install_tailscale.sh", "--boot", "1", **f2b)
+        self.assertEqual(code, 0, output)
+        self.assertIn("100.64.0.0/10 fd7a:115c:a1e0::/48\\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local", output)
+        self.assertLess(output.index("RECOMMENDED"), output.index("Verified tailscaled is running"))
+        (jails / "91-tailscale.local").write_text("[sshd]\nignoreip = 100.64.0.0/10\n")
+        code, output, _ = self.script("install_tailscale.sh", "--boot", "1", **f2b)
+        self.assertNotIn("RECOMMENDED", output)
 
     def test_fresh_repository_checks_signing_configuration_before_installing(self):
         self.stub("apt-get", ":")  # No stable source configured yet.

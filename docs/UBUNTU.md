@@ -133,6 +133,15 @@ as your regular user. Press Enter to use the machine's short hostname, or enter 
 different name. On first login, open the URL that Tailscale prints. On reruns, the
 script keeps the profile's other settings. It prints the assigned name and IPs.
 
+When fail2ban is installed, `install_tailscale.sh` recommends exempting Tailscale
+addresses, so a few failed logins from your own device can't ban it. The file sorts
+after `90-pcprep.local`, so it overrides that file's `ignoreip` and survives
+hardening reruns:
+
+```bash
+printf '[sshd]\nignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local && sudo systemctl try-reload-or-restart fail2ban
+```
+
 To let the script finish both admin settings, supply an existing Tailscale API
 access token in the `TS_API_TOKEN` environment variable for the join command.
 The token needs permission to change DNS for this tailnet and key expiry for
@@ -380,7 +389,9 @@ expiring key, no in-memory state, no "shields up") and be allowed through the
 firewall, and at least one account must be able to log in with a key and use
 sudo. Anything missing is a CRITICAL lockout risk. Then it covers pending
 security updates, reboots, automatic updates, the SSH config, firewall
-and Tailscale, sysctls, file permissions and passwordless sudo.
+and Tailscale, sysctls, `~/.ssh` folders and key files (owners, modes, broken
+or weak authorized keys, unprotected private keys), file permissions and
+passwordless sudo.
 
 A summary at the end lists every CRITICAL item, every check that could not
 run, and the warnings. The exit code is 0 when clean, 1 for warnings, 2 for

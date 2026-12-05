@@ -332,5 +332,61 @@ class RemoteAccess(SecCheck):
         self.assertEqual(got, "any - 0 deny")
 
 
+class SshFiles(SecCheck):
+    """~/.ssh folder, key file and authorized_keys content checks on a fixture home."""
+
+    def setUp(self):
+        super().setUp()
+        import getpass
+        self.me = getpass.getuser()
+        self.home = self.root / "home"
+        self.ssh = self.home / ".ssh"
+        self.ssh.mkdir(parents=True)
+        self.home.chmod(0o750)
+        self.ssh.chmod(0o700)
+        for name, kind, bits in (("ed", "ed25519", []), ("rsa", "rsa", ["-b", "1024"])):
+            subprocess.run(["ssh-keygen", "-q", "-t", kind, *bits, "-N", "", "-C", name, "-f", str(self.root / name)], check=True)
+        self.akf = self.ssh / "authorized_keys"
+        self.akf.write_text((self.root / "ed.pub").read_text())
+        self.akf.chmod(0o600)
+        self.keys = [f"F\t{self.me}\t{self.akf}\t0\t600\t{self.me}", f"K\t{self.me}\t{self.akf}\tSHA256:ed\tED25519\ted"]
+
+    def run_check(self):
+        (self.work / "keys.tsv").write_text("\n".join(self.keys) + "\n")
+        (self.work / "findings").write_text("")
+        self.bash(f"ssh_accounts() {{ printf '%s\\t%s\\n' {self.me} '{self.home}'; }}; CUR_ID=sshfiles; check_sshfiles")
+        return {sev: self.findings(sev) for sev in ("CRIT", "WARN", "INFO", "OK")}
+
+    def test_tidy_folder_passes(self):
+        (self.ssh / "config").write_text("Host *\n")
+        (self.ssh / "config").chmod(0o600)
+        got = self.run_check()
+        self.assertEqual(got["CRIT"] + got["WARN"], [])
+        self.assertTrue(any("of 1 account(s) have safe owners" in m for m in got["OK"]), got)
+
+    def test_unsafe_modes_bad_lines_and_weak_keys_are_reported(self):
+        self.ssh.chmod(0o777)
+        (self.ssh / "config").write_text("Host *\n")
+        (self.ssh / "config").chmod(0o666)
+        key = self.ssh / "id_ed25519"
+        key.write_text((self.root / "ed").read_text())
+        key.chmod(0o644)
+        github = self.ssh / "github"
+        github.write_text((self.root / "ed").read_text())
+        github.chmod(0o600)
+        rsa = (self.root / "rsa.pub").read_text()
+        self.akf.write_text(self.akf.read_text() + rsa + "AAAAC3Nza-broken-continuation-line\n# comment\n\n")
+        self.keys.append(f"K\t{self.me}\t{self.akf}\tSHA256:rsa\tRSA\trsa")
+        got = self.run_check()
+        for needle in (f"{self.ssh} is writable by group/others (mode 777)", f"private key {key} is readable by others (mode 644"):
+            self.assertTrue(any(needle in m for m in got["CRIT"]), (needle, got["CRIT"]))
+        for needle in (f"{self.ssh}/config is writable by group/others (mode 666)", "has 1 line(s) that are not valid keys",
+                       "1024-bit RSA key"):
+            self.assertTrue(any(needle in m for m in got["WARN"]), (needle, got["WARN"]))
+        self.assertTrue(any(str(github) in m and "no passphrase" in m for m in got["INFO"]), got["INFO"])
+        self.assertFalse(any(str(key) in m for m in got["INFO"]), "a readable key is reported as critical, not as info")
+        self.assertEqual(got["OK"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

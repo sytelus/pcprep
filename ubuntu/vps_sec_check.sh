@@ -15,7 +15,7 @@
 #   through the firewall, or the report raises a CRITICAL lockout risk. Then it
 #   checks pending security updates, reboots/restarts, automatic updates, OS support
 #   status, the effective sshd config, firewall/Tailscale/fail2ban, kernel
-#   sysctls, file permissions and privilege hygiene (passwordless sudo,
+#   sysctls, ~/.ssh folders and key files, file permissions and privilege hygiene (passwordless sudo,
 #   shared keys).
 #
 #   It prints one progress line per check while it runs, then a full report,
@@ -117,6 +117,7 @@ CHECKS=(
     "sshcfg|B|SSH server configuration|check_sshcfg"
     "firewall|B|Firewall & fail2ban|check_firewall"
     "kernel|B|Kernel & sysctl hardening|check_kernel"
+    "sshfiles|B|SSH folders & key files|check_sshfiles"
     "perms|B|Sensitive file permissions|check_perms"
     "privileges|B|Privilege & key hygiene|check_privileges"
 )
@@ -1050,7 +1051,7 @@ check_access() {
     done
     if have fail2ban-client && systemctl is-active --quiet fail2ban && [[ $public != any ]]; then
         local ign; ign=$(fail2ban-client get sshd ignoreip 2>/dev/null)
-        grep -q '100.64.0.0/10' <<< "$ign" || warn "fail2ban can ban your own Tailscale address after a few failed logins, blocking your SSH for the ban time; add 'ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48' to the [sshd] jail"
+        grep -q '100.64.0.0/10' <<< "$ign" || warn "fail2ban can ban your own Tailscale address after a few failed logins, blocking your SSH for the ban time; exempt the tailnet: printf '[sshd]\\nignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48\\n' | sudo tee /etc/fail2ban/jail.d/91-tailscale.local && sudo systemctl try-reload-or-restart fail2ban"
     fi
     local fs use
     while read -r use fs; do
@@ -1393,20 +1394,69 @@ check_perms() {
         local hm; hm=$(stat -c %a -- "$home")
         (( (8#$hm & 8#007) != 0 )) && { warn "$home is accessible by all users (mode $hm) — use 750 or 700"; bad=1; }
         (( (8#$hm & 8#020) != 0 )) && { warn "$home is group-writable (mode $hm)"; bad=1; }
-        [[ -d $home/.ssh ]] || continue
-        local sm; sm=$(stat -c %a -- "$home/.ssh")
-        (( (8#$sm & 8#077) != 0 )) && { warn "$home/.ssh has mode $sm (should be 700)"; bad=1; }
-        for f in "$home"/.ssh/*; do
-            [[ -f $f && ! -L $f ]] || continue
-            local fm; fm=$(stat -c %a -- "$f")
-            if [[ $f != *.pub && $f != */known_hosts* ]] && (( (8#$fm & 8#077) != 0 )); then
-                if head -n1 -- "$f" 2>/dev/null | grep -q 'PRIVATE KEY'; then crit "private key $f is readable by others (mode $fm)"
-                else warn "$f has mode $fm (should be 600)"; fi
-                bad=1
-            fi
-        done
     done < /etc/passwd
     ((bad)) || ok "account, sudo, SSH, cron and home-directory permissions are tight"
+}
+
+# Accounts whose SSH files matter, as "user<TAB>home": root and regular accounts.
+ssh_accounts() {
+    awk -F: '($3 == 0 || $3 >= 1000) && $1 != "nobody" { print $1 "\t" $6 }' /etc/passwd
+}
+
+# ~/.ssh folders and the files in them. sshd's StrictModes ignores authorized_keys
+# unless the home folder, ~/.ssh and the file belong to the user (or root) and only
+# the owner can write them, so a mistake here can also lock you out. The
+# authorized_keys owner and mode themselves are checked under "keys".
+check_sshfiles() {
+    ensure_keys
+    local u home d o m f fo fm bad=0 n=0 plain=() akfs
+    akfs=$(awk -F'\t' '$1 == "F" { print $3 }' "$WORK/keys.tsv")
+    while IFS=$'\t' read -r u home; do
+        [[ -d $home ]] || continue
+        o=$(stat -c %U -- "$home")
+        if [[ $o != "$u" && $o != root ]]; then
+            crit "$home is owned by '$o', not $u: that account can replace $u's SSH keys, and sshd ignores them (sudo chown $u: $home)"; bad=1
+        fi
+        d=$home/.ssh
+        [[ -e $d || -L $d ]] || continue
+        n=$((n + 1))
+        if [[ -L $d || ! -d $d ]]; then warn "$d is a symlink or not a folder; sshd may ignore $u's keys"; bad=1; continue; fi
+        o=$(stat -c %U -- "$d"); m=$(stat -c %a -- "$d")
+        if [[ $o != "$u" && $o != root ]]; then crit "$d is owned by '$o', not $u: that account can change $u's keys (sudo chown -R $u: $d)"; bad=1; fi
+        if (( (8#$m & 8#022) != 0 )); then crit "$d is writable by group/others (mode $m): they can add keys, and sshd ignores $u's keys (chmod 700 $d)"; bad=1
+        elif (( (8#$m & 8#077) != 0 )); then warn "$d has mode $m (should be 700: chmod 700 $d)"; bad=1; fi
+        for f in "$d"/* "$d"/.[!.]*; do
+            [[ -f $f && ! -L $f ]] || continue
+            grep -Fxq -- "$f" <<< "$akfs" && continue
+            fo=$(stat -c %U -- "$f"); fm=$(stat -c %a -- "$f")
+            if [[ $fo != "$u" && $fo != root ]]; then warn "$f is owned by '$fo', not $u (sudo chown $u: $f)"; bad=1; fi
+            if head -c 100 -- "$f" 2>/dev/null | grep -q 'PRIVATE KEY'; then
+                if (( (8#$fm & 8#077) != 0 )); then crit "private key $f is readable by others (mode $fm: chmod 600 $f)"; bad=1
+                elif ssh-keygen -y -P '' -f "$f" < /dev/null > /dev/null 2>&1; then plain+=("$f"); fi
+            elif (( (8#$fm & 8#022) != 0 )); then
+                warn "$f is writable by group/others (mode $fm); ssh refuses such files (chmod 600 $f)"; bad=1
+            fi
+        done
+    done < <(ssh_accounts)
+
+    # authorized_keys contents: lines sshd can't use, and key types it rejects or will.
+    local total valid bits type
+    for f in $akfs; do
+        [[ -s $f ]] || continue
+        total=$(grep -cvE '^[[:space:]]*(#|$)' -- "$f")
+        valid=$(awk -F'\t' -v f="$f" '$1 == "K" && $3 == f' "$WORK/keys.tsv" | wc -l)
+        if ((total > valid)); then warn "$f has $((total - valid)) line(s) that are not valid keys, so sshd skips them (a key pasted across several lines?)"; bad=1; fi
+        while read -r bits _ _ type; do
+            type=${type##*(}; type=${type%)}
+            case $type in
+                DSA) warn "$f has a DSA key, which current OpenSSH rejects; replace it with an ed25519 key"; bad=1 ;;
+                RSA) if ((bits < 2048)); then warn "$f has a $bits-bit RSA key, which sshd rejects or will soon; replace it with an ed25519 key"; bad=1
+                     elif ((bits < 3072)); then info "$f has a $bits-bit RSA key; ed25519 or RSA 3072+ is recommended"; fi ;;
+            esac
+        done < <(ssh-keygen -lf "$f" 2>/dev/null | awk '{ print $1, $2, "x", $NF }')
+    done
+    ((${#plain[@]})) && info "private key(s) with no passphrase on this server: ${plain[*]}. Anyone who gets into the account can use them; give each one (e.g. a GitHub deploy key) only the access it needs"
+    ((bad)) || ok "~/.ssh folders and key files of $n account(s) have safe owners and permissions, and every authorized key is valid"
 }
 
 check_privileges() {
