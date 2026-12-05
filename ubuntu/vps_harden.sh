@@ -2,6 +2,38 @@
 # Harden a prepared Ubuntu 24.04/26.04 VPS. Keep your existing SSH session open.
 # Run as your admin: sudo bash ubuntu/vps_harden.sh
 # Account selection, options, recovery and guide conflicts are in docs/UBUNTU.md.
+
+print_plan() {
+    cat <<'PLAN'
+System changes made as needed
+- Back up SSH settings and /etc/sudoers.d rules under /root.
+- Write a private setup log in /var/log.
+- Enable daily Ubuntu security updates plus updates from configured cloudflared, Caddy and GitHub CLI sources.
+- Enable automatic cleanup of unused kernels and dependencies.
+- Schedule required reboots for 03:30 server time by default, even with users logged in.
+- Use Fail2ban to ban addresses after repeated SSH failures, optionally across all ports for repeat offenders.
+- Install missing tools for audit logging, package checksums and scheduled jobs.
+- Disable modem, desktop disk and firmware services on VMs unless marked to keep.
+- Disable multipath services only on VMs with confirmed single-path storage.
+- Restrict access to kernel logs and kernel memory addresses.
+- Restrict unsafe file and pipe creation in shared temporary directories.
+- Disable privileged program crash dumps unless Apport manages them.
+- Apply protections against TCP floods, broadcast pings and unwanted routing changes where host policy allows.
+- Set permissions on .ssh (700), private keys and login files (600), and public keys (644).
+- Record changes to sensitive system files, SSH keys and kernel modules in the audit log.
+- Schedule package integrity checks weekly (daily if already configured).
+- Require SSH keys by default and block direct root login.
+- Limit SSH sign-in attempts, connections awaiting login and timeouts for unresponsive clients.
+- Log the fingerprint of the SSH key used for each login.
+- Disable SSH agent and X11 forwarding, tunnel devices and publicly bound reverse forwards by default.
+- Include the admin in the SSH allowlist and users with their own SSH rules when creating a new list.
+- Move SSH to a different port if requested through SSH_PORT.
+- Enable the firewall with SSH access, blocking incoming and allowing outgoing connections by default.
+- Set a 10-minute rollback timer for access changes until a new admin login confirms them.
+- Disable provider logins such as ubuntu unless protected as an admin or by a per-user SSH rule.
+PLAN
+}
+
 set -Eeuo pipefail
 export LC_ALL=C PYTHONUNBUFFERED=1
 umask 077
@@ -36,12 +68,7 @@ finish() {
 trap finish EXIT
 trap 'printf "ERROR: %s failed at line %s (exit %s).\n" "$phase" "$LINENO" "$?" >&2' ERR
 
-printf '%s\n' 'Plan for this VPS:' \
-    '  1. Verify the admin SSH key, supported OS and tools. Back up SSH and sudoers.' \
-    '  2. Configure security updates and cleanup. Verify APT and the Fail2ban jails.' \
-    '  3. Install audit and checksum tools. Review unused VM services and apply kernel settings.' \
-    '  4. Check SSH file permissions, activate audit watches and verify package checksums.' \
-    '  5. Report exposure and failed services. Stage SSH/firewall changes with timed rollback.'
+print_plan
 (( EUID == 0 )) || die "Run with sudo from the administrator account."
 # shellcheck source=/dev/null
 . /etc/os-release
