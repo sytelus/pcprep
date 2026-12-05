@@ -227,5 +227,110 @@ run_checks; print_report; print_summary; echo "EXIT=$EXIT_CODE"
         self.assertIn("include an invalid one", r.stderr)
 
 
+class RemoteAccess(SecCheck):
+    """The lockout check, with only the listed real tools on PATH so a tool can be 'not installed'."""
+    TOOLS = ("bash awk sed grep cut tr wc date stat getent head tail python3 cat sort uniq paste column "
+             "mktemp rm df id ls od readlink touch mkdir chmod env locale").split()
+
+    def setUp(self):
+        super().setUp()
+        import getpass, shutil
+        self.me = getpass.getuser()
+        tools = self.root / "tools"
+        tools.mkdir()
+        for tool in self.TOOLS:
+            if shutil.which(tool):
+                (tools / tool).symlink_to(shutil.which(tool))
+        self.path = f"{self.bin}:{tools}"
+        akf = self.root / "authorized_keys"
+        akf.write_text("ssh-ed25519 AAAA me\n")
+        akf.chmod(0o600)
+        (self.work / "keys.tsv").write_text(f"F\t{self.me}\t{akf}\t0\t600\t{self.me}\n"
+                                            f"K\t{self.me}\t{akf}\tSHA256:me\tED25519\tme\n")
+        self.sshd_config = f"port 22\nallowusers {self.me}\nlistenaddress 0.0.0.0:22\nauthorizedkeysfile .ssh/authorized_keys\n"
+        self.stub("ufw", 'cat "$FIXTURE/ufw.txt"')
+        self.stub("systemctl", 'case "$1" in is-enabled) grep -qx "$3" "$FIXTURE/enabled";; '
+                               'is-active) grep -qx "$3" "$FIXTURE/active";; '
+                               'show) echo "{ argv[]=/usr/sbin/tailscaled --state=$FIXTURE/ts.state ; }";; esac')
+        self.stub("apt-config", 'printf \'%s\\n\' \'Unattended-Upgrade::Automatic-Reboot "true";\' '
+                                '\'Unattended-Upgrade::Automatic-Reboot-Time "03:30";\'')
+        self.stub("sudo", f'test "$*" = "-n -l -U {self.me}" && echo "    (ALL : ALL) NOPASSWD: ALL"; true')
+        (self.root / "ts.state").write_text("{}")
+
+    def tailscale(self, state="Running", online=True, expiry=None, shields=False, enabled=True):
+        import json
+        self.stub("tailscale", 'case "$1" in status) cat "$FIXTURE/ts.json";; debug) cat "$FIXTURE/prefs.json";; '
+                               'ip) echo 100.64.0.5;; esac')
+        (self.root / "ts.json").write_text(json.dumps({"BackendState": state, "Self": {"Online": online, "KeyExpiry": expiry}}))
+        (self.root / "prefs.json").write_text(json.dumps({"ShieldsUp": shields, "RunSSH": False}))
+        units = ["ssh.socket", "ufw"] + (["tailscaled"] if enabled else [])
+        (self.root / "enabled").write_text("\n".join(units) + "\n")
+        (self.root / "active").write_text("tailscaled\n" if state == "Running" else "")
+
+    def ufw(self, *rules):
+        (self.root / "ufw.txt").write_text("Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n"
+                                           "To                         Action      From\n" + "\n".join(rules) + "\n")
+
+    def run_access(self):
+        self.bash("parse_args --since 2026-01-01; CUR_ID=access; check_access", env_extra={"PATH": self.path})
+        return self.findings("CRIT"), self.findings("OK")
+
+    def test_closed_ssh_with_broken_tailscale_is_a_lockout_risk(self):
+        self.tailscale(state="Stopped", online=False, expiry="2000-01-01T00:00:00Z", shields=True, enabled=False)
+        self.ufw("41641/udp                  ALLOW IN    Anywhere")
+        crit, _ = self.run_access()
+        lockout = [m for m in crit if m.startswith("LOCKOUT RISK")]
+        for needle in ("tailscaled is not enabled at boot", "tailscaled is not running", "Tailscale is not connected (state: Stopped",
+                       "shields up", "no rule allowing SSH (port 22) on tailscale0", "node key EXPIRED on 2000-01-01"):
+            self.assertTrue(any(needle in m for m in lockout), (needle, lockout))
+        self.assertTrue(all("automatic reboots are on (at 03:30)" in m for m in lockout), lockout)
+
+    def test_closed_ssh_with_healthy_tailscale_passes(self):
+        self.tailscale()
+        self.ufw("22/tcp on tailscale0       ALLOW IN    Anywhere", "41641/udp                  ALLOW IN    Anywhere")
+        crit, ok = self.run_access()
+        self.assertEqual(crit, [])
+        self.assertTrue(any(m.startswith("SSH is closed to the internet and reachable over Tailscale (100.64.0.5)") for m in ok), ok)
+        self.assertTrue(any("can log in over SSH with a key and use sudo" in m for m in ok), ok)
+
+    def test_tailscale_missing_matters_only_when_ssh_is_closed(self):
+        (self.root / "enabled").write_text("ssh.socket\nufw\n")
+        (self.root / "active").write_text("")
+        self.ufw("22/tcp                     ALLOW IN    Anywhere")
+        crit, ok = self.run_access()
+        self.assertEqual(crit, [])
+        self.assertTrue(any("open to the internet, so access does not depend on Tailscale" in m for m in ok), ok)
+        self.ufw("41641/udp                  ALLOW IN    Anywhere")
+        (self.work / "exposure").unlink()
+        (self.work / "findings").write_text("")
+        crit, _ = self.run_access()
+        self.assertTrue(any(m.startswith("LOCKOUT RISK") and "Tailscale is not installed" in m for m in crit), crit)
+
+    def test_no_account_with_key_and_sudo(self):
+        self.tailscale()
+        self.ufw("22/tcp                     ALLOW IN    Anywhere")
+        self.stub("sudo", "true")  # nobody may sudo
+        crit, _ = self.run_access()
+        self.assertTrue(any(m.startswith("no account can log in over SSH with a key and then use sudo") for m in crit), crit)
+
+    def test_ufw_rule_parsing(self):
+        cases = [
+            (["22/tcp ALLOW IN Anywhere"], "22", "any - 0 allow"),
+            (["OpenSSH LIMIT IN Anywhere (v6)"], "22", "any - 0 allow"),
+            (["22 on eth0 ALLOW IN 203.0.113.0/24"], "22", "restricted 203.0.113.0/24@eth0 0 allow"),
+            (["Anywhere on tailscale0 ALLOW IN Anywhere"], "22", "none - 1 allow"),
+            (["22/tcp ALLOW IN 100.101.0.0/16  # tailnet"], "22", "none - 1 allow"),
+            (["2222/tcp ALLOW IN Anywhere", "41641/udp ALLOW IN Anywhere"], "22", "none - 0 allow"),
+            (["1000:3000/tcp ALLOW IN Anywhere"], "2222", "any - 0 allow"),
+            (["80,443,22/tcp ALLOW IN Anywhere"], "22", "any - 0 allow"),
+        ]
+        for rules, port, want in cases:
+            status = "Status: active\nDefault: deny (incoming), allow (outgoing)\n" + "\n".join(rules) + "\n"
+            got = self.bash('ufw_ssh_rules "$1" <<< "$2"', port, status).stdout.strip()
+            self.assertEqual(got, want, rules)
+        got = self.bash('ufw_ssh_rules 22 <<< "$1"', "Default: allow (incoming), deny (outgoing)\n").stdout.strip()
+        self.assertEqual(got, "any - 0 deny")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,11 @@
 #   preload, PAM, shell init files), suspicious processes and connections,
 #   unexpected files, package-file integrity and the auditd trail.
 #
-#   Part B, "Vulnerabilities & hardening": things that need fixing. It checks
-#   pending security updates, reboots/restarts, automatic updates, OS support
+#   Part B, "Vulnerabilities & hardening": things that need fixing. It first
+#   checks that you can still get in after a reboot: when public SSH is closed,
+#   Tailscale must be installed, start at boot, stay logged in and be allowed
+#   through the firewall, or the report raises a CRITICAL lockout risk. Then it
+#   checks pending security updates, reboots/restarts, automatic updates, OS support
 #   status, the effective sshd config, firewall/Tailscale/fail2ban, kernel
 #   sysctls, file permissions and privilege hygiene (passwordless sudo,
 #   shared keys).
@@ -106,12 +109,13 @@ CHECKS=(
     "files|A|Suspicious files & SUID binaries|check_files"
     "integrity|A|Package file integrity|check_integrity"
     "audit|A|auditd change trail|check_audit"
+    "access|B|Remote access after reboot|check_access"
     "updates|B|Pending security updates|check_updates"
     "reboot|B|Reboot & service restarts|check_reboot"
     "autoupd|B|Automatic updates|check_autoupd"
     "support|B|OS support & Ubuntu Pro status|check_support"
     "sshcfg|B|SSH server configuration|check_sshcfg"
-    "firewall|B|Firewall, Tailscale & fail2ban|check_firewall"
+    "firewall|B|Firewall & fail2ban|check_firewall"
     "kernel|B|Kernel & sysctl hardening|check_kernel"
     "perms|B|Sensitive file permissions|check_perms"
     "privileges|B|Privilege & key hygiene|check_privileges"
@@ -905,6 +909,161 @@ check_audit() {
 # PART B - VULNERABILITIES & HARDENING
 # =============================================================================
 
+# Tailscale facts as "state online expiry ip4 shields runssh boot_enabled active persistent":
+ts_facts() {
+    local js prefs ip4 boot=0 active=0 persistent=1 unit
+    js=$(tailscale status --json 2>/dev/null)
+    prefs=$(tailscale debug prefs 2>/dev/null)
+    ip4=$(tailscale ip -4 2>/dev/null | head -n1)
+    systemctl is-enabled --quiet tailscaled 2>/dev/null && boot=1
+    systemctl is-active --quiet tailscaled 2>/dev/null && active=1
+    # State kept only in memory (--state=mem:) is lost at reboot: the node must be re-authorized.
+    unit="$(systemctl show tailscaled -p ExecStart --value 2>/dev/null) $(grep -E '^FLAGS=' /etc/default/tailscaled 2>/dev/null)"
+    if [[ $unit == *mem:* ]]; then persistent=0
+    elif [[ $unit =~ --state=([^ ;\"]+) && ${BASH_REMATCH[1]} != *'$'* ]]; then [[ -s ${BASH_REMATCH[1]} ]] || persistent=0
+    elif [[ -d /var/lib/tailscale ]]; then [[ -s /var/lib/tailscale/tailscaled.state ]] || persistent=0
+    fi
+    python3 -I -c 'import json, sys
+def load(text):
+    try: return json.loads(text) if text.strip() else {}
+    except ValueError: return {}
+status, prefs = load(sys.argv[1]), load(sys.argv[2])
+me = status.get("Self") or {}
+print(status.get("BackendState") or "unknown", me.get("Online", False), me.get("KeyExpiry") or "none",
+      sys.argv[3] or "-", prefs.get("ShieldsUp", False), prefs.get("RunSSH", False), *sys.argv[4:])' \
+        "$js" "$prefs" "$ip4" "$boot" "$active" "$persistent"
+}
+
+check_access() {
+    ensure_exposure; ensure_keys
+    local ufw public sources tailnet outgoing ports
+    read -r ufw public sources tailnet outgoing < "$WORK/exposure"
+    ports=$(cat "$WORK/ssh.ports")
+    # What could turn a problem into an outage on its own: a pending or automatic reboot.
+    local when='' cfg; cfg=$(apt-config dump 2>/dev/null)
+    [[ -f /var/run/reboot-required ]] && when="a reboot is already pending"
+    if [[ $(awk -F'"' '/^Unattended-Upgrade::Automatic-Reboot /{ print $2 }' <<< "$cfg") == true ]]; then
+        when+="${when:+; }automatic reboots are on (at $(awk -F'"' '/^Unattended-Upgrade::Automatic-Reboot-Time /{ print $2 }' <<< "$cfg"))"
+    fi
+    local risk="you could lose all remote access${when:+ — $when}"
+
+    # 1. sshd itself must start at boot with a valid config.
+    if have sshd; then
+        sshd -t >/dev/null 2>"$WORK/sshd-t.err" \
+            || crit "sshd's config is invalid ($(head -c 150 "$WORK/sshd-t.err" | tr '\n' ' ')): the running daemon keeps the old one, but after a reboot SSH will not start — $risk"
+        local u boot_ssh=0
+        for u in ssh.socket ssh.service sshd.service; do systemctl is-enabled --quiet "$u" 2>/dev/null && boot_ssh=1; done
+        ((boot_ssh)) || crit "neither ssh.socket nor ssh.service is enabled, so SSH will not start after a reboot — $risk"
+        local la; la=$(sshd_value listenaddress | sed -E 's/:[0-9]+$//; s/^\[//; s/\]$//')
+        if grep -qE '^(100\.|fd7a:115c:a1e0:)' <<< "$la"; then
+            warn "sshd listens on a Tailscale address ($(grep -E '^(100\.|fd7a)' <<< "$la" | tr '\n' ' ')); if tailscale0 is not up when sshd starts at boot, it cannot bind. Listen on 0.0.0.0/:: and let the firewall restrict access"
+        fi
+        local loopback_only=1
+        grep -qvE '^(127\.|::1$|localhost)' <<< "$la" && loopback_only=0
+    fi
+
+    # 2. Tailscale facts (when installed).
+    local ts=0 state=none online=False expiry=none ip4=- shields=False runssh=False tboot=0 tactive=0 tpersist=0
+    if have tailscale; then
+        ts=1
+        read -r state online expiry ip4 shields runssh tboot tactive tpersist <<< "$(ts_facts)"
+    fi
+    local problems=()
+    if ((ts == 0)); then problems+=("Tailscale is not installed")
+    else
+        ((tboot)) || problems+=("tailscaled is not enabled at boot (fix: sudo systemctl enable tailscaled)")
+        ((tactive)) || problems+=("tailscaled is not running (fix: sudo systemctl start tailscaled)")
+        [[ $state == Running && $online == True ]] || problems+=("Tailscale is not connected (state: $state; fix: sudo tailscale up)")
+        ((tpersist)) || problems+=("Tailscale keeps its login only in memory, so after a reboot the server must be authorized again")
+        [[ $shields == True ]] && problems+=("Tailscale 'shields up' blocks every incoming connection (fix: sudo tailscale set --shields-up=false)")
+        if ((tailnet == 0)) && [[ $runssh != True ]]; then
+            problems+=("the firewall has no rule allowing SSH (port $ports) on tailscale0 (fix: sudo ufw allow in on tailscale0 to any port ${ports%% *} proto tcp)")
+        fi
+        if [[ ${loopback_only:-0} == 1 && $runssh != True ]]; then problems+=("sshd listens only on loopback, so SSH cannot be reached over Tailscale either"); fi
+        [[ $outgoing == deny || $outgoing == reject ]] && warn "ufw blocks outgoing traffic by default; make sure outbound UDP 41641 and TCP 443 are allowed or Tailscale cannot connect"
+        if [[ $expiry != none ]]; then
+            local left=$(( ($(date -d "$expiry" +%s) - $(date +%s)) / 86400 ))
+            if ((left < 0)); then problems+=("the Tailscale node key EXPIRED on $expiry; re-authenticate (sudo tailscale up) and disable key expiry for this machine in the admin console")
+            elif ((left <= 14)); then problems+=("the Tailscale node key expires in $left day(s) ($expiry); disable key expiry for this machine in the Tailscale admin console")
+            else warn "the Tailscale node key expires $expiry ($left days); after that the server leaves the tailnet — disable key expiry for it in the admin console"; fi
+        fi
+    fi
+
+    # 3. Decide: if SSH is closed to the internet, every Tailscale problem is a lockout risk.
+    local p
+    case $public in
+        any)
+            ok "SSH (port $ports) is open to the internet, so access does not depend on Tailscale"
+            ((ts)) && ((${#problems[@]})) && info "Tailscale would not be a working fallback: $(IFS=';'; echo "${problems[*]}")"
+            ;;
+        restricted)
+            info "SSH from the internet is allowed only from: ${sources//,/, }"
+            for p in "${problems[@]}"; do warn "if those addresses change, Tailscale is your way in, but $p"; done
+            ;;
+        none)
+            if ((${#problems[@]})); then
+                for p in "${problems[@]}"; do crit "LOCKOUT RISK: SSH is closed to the internet and $p — $risk. Fix it, or reopen SSH first with ubuntu/enable_ssh.sh"; done
+            else
+                ok "SSH is closed to the internet and reachable over Tailscale ($ip4), which starts at boot, keeps its login and is allowed through the firewall"
+            fi
+            ;;
+        *)
+            info "could not tell whether SSH is reachable from the internet (ufw: $ufw); the provider's own firewall is not visible from here"
+            ;;
+    esac
+    [[ $runssh == True ]] && info "Tailscale SSH is on: tailnet users can log in through Tailscale's own SSH server, not sshd"
+
+    # 4. At least one account must be able to log in with a key and then use sudo.
+    local allowed; allowed=" $(sshd_value allowusers | sed 's/@.*//' | tr '\n' ' ') "
+    local today=$(( $(date +%s) / 86400 )) admins=0
+    { printf 'ACCOUNT\tSSH ALLOWED\tKEYS\tSUDO\tPROBLEMS\n'
+      while IFS= read -r u; do
+          local ok_ssh=yes keys sudo=no why=() exp home
+          [[ $allowed =~ ^\ +$ || $allowed == *" $u "* ]] || ok_ssh=no
+          keys=$(awk -F'\t' -v u="$u" '$1 == "K" && $2 == u' "$WORK/keys.tsv" | wc -l)
+          ((keys)) || why+=("no authorized key")
+          exp=$(getent shadow "$u" 2>/dev/null | cut -d: -f8)
+          if [[ -n $exp ]]; then
+              ((exp <= today)) && why+=("account expired")
+              ((exp > today && exp - today <= 30)) && echo "EXPIRING $u $((exp - today))" >> "$WORK/access.notes"
+          fi
+          home=$(getent passwd "$u" | cut -d: -f6)
+          local f
+          for f in "$home" "$home/.ssh" $(awk -F'\t' -v u="$u" '$1 == "F" && $2 == u { print $3 }' "$WORK/keys.tsv"); do
+              [[ -e $f ]] || continue
+              (( (8#$(stat -c %a -- "$f") & 8#022) != 0 )) && why+=("$f is group/world-writable, so sshd ignores the key")
+          done
+          sudo -n -l -U "$u" 2>/dev/null | grep -qE '\((ALL|root)[^)]*\)[[:space:]]+(NOPASSWD: *)?ALL' && sudo=yes
+          [[ $ok_ssh == yes && ${#why[@]} == 0 && $sudo == yes ]] && echo ADMIN >> "$WORK/access.notes"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$u" "$ok_ssh" "$keys" "$sudo" "$(IFS=';'; echo "${why[*]:--}")"
+      done < <(login_users | grep -vx root)
+    } | table "Accounts that could get you back in:"
+    admins=$(grep -c '^ADMIN' "$WORK/access.notes" 2>/dev/null)
+    if ((admins == 0)); then crit "no account can log in over SSH with a key and then use sudo — $risk (see the table below)"
+    else ok "$admins account(s) can log in over SSH with a key and use sudo"; fi
+    grep '^EXPIRING' "$WORK/access.notes" 2>/dev/null | while read -r _ u d; do warn "account $u expires in $d day(s); it cannot log in after that (sudo chage -E -1 $u)"; done
+
+    # 5. Things that block logins or the tailnet path at runtime.
+    local f
+    for f in /etc/nologin /run/nologin; do
+        [[ -e $f ]] && crit "$f exists, so only root may log in — and root SSH login is disabled (remove it: sudo rm $f)"
+    done
+    if have fail2ban-client && systemctl is-active --quiet fail2ban && [[ $public != any ]]; then
+        local ign; ign=$(fail2ban-client get sshd ignoreip 2>/dev/null)
+        grep -q '100.64.0.0/10' <<< "$ign" || warn "fail2ban can ban your own Tailscale address after a few failed logins (for its ban time, from every port); add 'ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48' to the [sshd] jail"
+    fi
+    local fs use
+    while read -r use fs; do
+        use=${use%\%}
+        if ((use >= 98)); then crit "$fs is ${use}% full — logins, updates and logging start failing"
+        elif ((use >= 90)); then warn "$fs is ${use}% full"; fi
+    done < <(df -P / /var /home /tmp 2>/dev/null | awk 'NR > 1 { print $5, $6 }' | sort -u)
+    # Last resort when SSH fails: the provider console, which needs a password.
+    if ! getent shadow 2>/dev/null | awk -F: -v l="$(login_users | tr '\n' ' ')" 'BEGIN { split(l, a, " "); for (i in a) u[a[i]] = 1 } ($1 in u) && $2 !~ /^[!*]/ && $2 != "" { found = 1 } END { exit !found }'; then
+        info "no account has a password, so the provider's browser console cannot log you in; your fallback is the provider's rescue mode (vps_secure.md section 8.5)"
+    fi
+}
+
 check_updates() {
     local newest age
     newest=$(stat -c %Y /var/lib/apt/lists/*_InRelease 2>/dev/null | sort -n | tail -n1)
@@ -1071,49 +1230,91 @@ check_sshcfg() {
     detail "OpenSSH: $(ssh -V 2>&1)"
 }
 
-check_firewall() {
-    local public_ssh=unknown
+# How SSH can be reached, from one `ufw status verbose` snapshot. Writes
+# $WORK/exposure: "ufw public sources tailnet outgoing ports" where
+#   ufw      active | inactive | missing | error
+#   public   any (whole internet) | restricted (listed sources only) | none | unknown
+#   sources  comma-separated allowed sources when restricted, else "-"
+#   tailnet  1 if a rule allows SSH on tailscale0 or from the Tailscale ranges
+#   outgoing ufw's default outgoing policy
+ensure_exposure() {
+    [[ -f $WORK/exposure ]] && return 0
+    local ports; ports=$(sshd_value port | paste -sd' ' -)
+    [[ -z $ports ]] && ports=22
+    local ufw=missing public=unknown sources=- tailnet=0 outgoing=allow st
     if have ufw; then
-        local st; st=$(try "ufw status" ufw status verbose) || return 0
-        if ! grep -q '^Status: active' <<< "$st"; then crit "the ufw firewall is INACTIVE — every listening port is reachable"
+        if st=$(try "ufw status" ufw status verbose); then
+            if grep -q '^Status: active' <<< "$st"; then
+                ufw=active
+                read -r public sources tailnet outgoing < <(ufw_ssh_rules "$ports" <<< "$st")
+            else
+                ufw=inactive; public=any
+            fi
+            printf '%s\n' "$st" > "$WORK/ufw.status"
         else
-            local inc; inc=$(awk '/^Default:/ { for (i = 1; i <= NF; i++) if ($i ~ /\(incoming\)/) print $(i-1) }' <<< "$st")
+            ufw=error
+        fi
+    fi
+    printf '%s %s %s %s %s\n' "$ufw" "$public" "$sources" "$tailnet" "$outgoing" > "$WORK/exposure"
+    printf '%s\n' "$ports" > "$WORK/ssh.ports"
+}
+
+# ufw status verbose on stdin, SSH ports as $1 -> "public sources tailnet outgoing".
+ufw_ssh_rules() {
+    awk -v ports="$1" '
+        BEGIN { n = split(ports, P, " "); for (i = 1; i <= n; i++) want[P[i]] = 1; pub = "none"; tail = 0; out = "allow"; src = "" }
+        /^Default:/ { for (i = 1; i <= NF; i++) { if ($i ~ /\(incoming\)/) inc = $(i-1); if ($i ~ /\(outgoing\)/) out = $(i-1) }
+                      sub(/,$/, "", inc); sub(/,$/, "", out); next }
+        {
+            line = $0; sub(/[[:space:]]+#.*/, "", line)
+            if (!match(line, /[[:space:]]+(ALLOW|LIMIT) IN[[:space:]]+/)) next
+            to = substr(line, 1, RSTART - 1); from = substr(line, RSTART + RLENGTH)
+            gsub(/ \(v6\)/, "", to); gsub(/ \(v6\)/, "", from); sub(/[[:space:]]+$/, "", from)
+            iface = ""; if (split(to, t, / on /) > 1) { to = t[1]; iface = t[2] }
+            nw = split(to, w, " "); spec = w[nw]
+            if (spec ~ /\/udp$/) next
+            sub(/\/tcp$/, "", spec)
+            hit = 0
+            if (spec == "Anywhere" || spec ~ /^[0-9]+\.[0-9.]+(\/[0-9]+)?$/ || spec ~ /:.*:/) hit = 1   # address only: all ports
+            else if (spec == "OpenSSH") hit = ("22" in want)
+            else { m = split(spec, parts, ",")
+                   for (i = 1; i <= m; i++) { k = split(parts[i], e, ":"); lo = e[1] + 0; hi = (k > 1 ? e[2] : e[1]) + 0
+                                              for (p in want) if (p + 0 >= lo && p + 0 <= hi) hit = 1 } }
+            if (!hit) next
+            tailsrc = (from ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ || from ~ /^fd7a:115c:a1e0:/)
+            if (iface == "tailscale0" || (iface == "" && tailsrc)) tail = 1
+            else if (from ~ /^Anywhere/) pub = "any"
+            else { if (pub != "any") pub = "restricted"; src = src (src ? "," : "") from (iface ? "@" iface : "") }
+        }
+        END { if (inc == "allow") pub = "any"; print pub, (src == "" ? "-" : src), tail, out }'
+}
+
+check_firewall() {
+    ensure_exposure
+    local ufw public sources tailnet outgoing
+    read -r ufw public sources tailnet outgoing < "$WORK/exposure"
+    case $ufw in
+        active)
+            local st; st=$(cat "$WORK/ufw.status")
+            local inc; inc=$(awk '/^Default:/ { for (i = 1; i <= NF; i++) if ($i ~ /\(incoming\)/) print $(i-1) }' <<< "$st" | tr -d ,)
             [[ $inc == deny || $inc == reject ]] && ok "ufw is active and blocks incoming traffic by default" || crit "ufw default incoming policy is '$inc' — should be deny"
+            # ufw starts at boot only if both the unit and its own ENABLED flag say so.
+            if ! systemctl is-enabled --quiet ufw 2>/dev/null || ! grep -qx 'ENABLED=yes' /etc/ufw/ufw.conf 2>/dev/null; then
+                crit "ufw is active now but will NOT be enabled after a reboot (systemd unit or ENABLED=yes in /etc/ufw/ufw.conf missing) — run: sudo ufw enable"
+            fi
             local open
             open=$(awk '/ALLOW IN|LIMIT IN/ && !/ on / && /Anywhere/' <<< "$st" | awk '{ print $1 }' | sort -u | tr '\n' ' ')
             [[ -n $open ]] && info "open to the whole internet: $open"
-            if awk '/ALLOW IN|LIMIT IN/ && !/ on /' <<< "$st" | grep -qE '^(22|22/tcp|OpenSSH)[[:space:]]'; then public_ssh=yes
-                info "SSH is reachable from the internet; consider Tailscale-only SSH (vps_secure.md section 8)"
-            else public_ssh=no; fi
+            [[ $public == any ]] && info "SSH is reachable from the internet; consider Tailscale-only SSH (vps_secure.md section 8)"
             [[ $(awk -F= '/^IPV6=/{ print $2 }' /etc/default/ufw 2>/dev/null) == yes ]] || { ip -6 addr show scope global 2>/dev/null | grep -q inet6 && crit "ufw IPv6 filtering is off but the server has a public IPv6 address"; }
             detail "ufw rules:" "$(sed -n '/^To/,$p' <<< "$st" | sed 's/^/  /')"
-        fi
-    elif have nft && [[ -n $(nft list ruleset 2>/dev/null) ]]; then
-        info "ufw not installed; nftables rules exist (not analyzed)"
-    else
-        crit "no firewall (ufw/nftables) is configured"
-    fi
-    if have tailscale; then
-        local js; js=$(tailscale status --json 2>/dev/null)
-        local ts
-        ts=$(python3 -I -c 'import json,sys
-d = json.load(sys.stdin); s = d.get("Self") or {}
-print(d.get("BackendState", "?"), s.get("Online", False), s.get("KeyExpiry") or "none", s.get("HostName", "?"))' <<< "$js" 2>/dev/null) || ts="? False none ?"
-        read -r state online expiry tsname <<< "$ts"
-        if [[ $state == Running && $online == True ]]; then
-            ok "Tailscale is connected as $tsname ($(tailscale ip -4 2>/dev/null))"
-            if [[ $expiry != none ]]; then
-                local left=$(( ($(date -d "$expiry" +%s) - $(date +%s)) / 86400 ))
-                if ((left < 30)); then warn "Tailscale key expires in $left days ($expiry); disable key expiry for this server in the admin console"
-                else info "Tailscale key expires $expiry; consider disabling key expiry for servers"; fi
-            fi
-        elif [[ $public_ssh == no ]]; then
-            crit "Tailscale is not connected ($state) and public SSH is closed — you may be locked out; use the provider's rescue mode (vps_secure.md section 8.5)"
-        else
-            warn "Tailscale is installed but not connected ($state)"
-        fi
-        systemctl is-enabled --quiet tailscaled 2>/dev/null || { [[ $public_ssh == no ]] && crit "tailscaled won't start at boot while SSH is only allowed over Tailscale"; }
-    fi
+            ;;
+        inactive) crit "the ufw firewall is INACTIVE — every listening port is reachable" ;;
+        error) ;;  # try() already recorded the failure
+        missing)
+            if have nft && [[ -n $(nft list ruleset 2>/dev/null) ]]; then info "ufw not installed; nftables rules exist (not analyzed)"
+            else crit "no firewall (ufw/nftables) is configured"; fi ;;
+    esac
     if have fail2ban-client; then
         if systemctl is-active --quiet fail2ban; then
             local jail; jail=$(fail2ban-client status sshd 2>/dev/null)
@@ -1121,10 +1322,10 @@ print(d.get("BackendState", "?"), s.get("Online", False), s.get("KeyExpiry") or 
                 ok "fail2ban protects SSH ($(awk -F: '/Currently banned/{ gsub(/[ \t]/, "", $2); print $2 }' <<< "$jail") banned now, $(awk -F: '/Total banned/{ gsub(/[ \t]/, "", $2); print $2 }' <<< "$jail") in total)"
             else warn "fail2ban is running without an sshd jail"; fi
         else
-            [[ $public_ssh == no ]] && info "fail2ban is not running (SSH is not public)" || warn "fail2ban is installed but not running"
+            [[ $public == any ]] && warn "fail2ban is installed but not running" || info "fail2ban is not running (SSH is not public)"
         fi
     else
-        [[ $public_ssh == yes ]] && warn "fail2ban is not installed while SSH is open to the internet"
+        [[ $public == any ]] && warn "fail2ban is not installed while SSH is open to the internet"
     fi
 }
 

@@ -351,6 +351,8 @@ tailscale ping vps                          # "via <ip>:41641" = direct; "via DE
   with rescue access confirmed.
 - fail2ban keeps running but will see almost nothing. That's expected.
 - To open public SSH again temporarily (e.g. from the KVM console): `sudo ufw allow 22/tcp`.
+- `ubuntu/vps_sec_check.sh --only access` checks this whole setup and raises a
+  CRITICAL lockout risk if any part of the Tailscale path would fail after a reboot.
 
 ---
 

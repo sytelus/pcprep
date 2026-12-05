@@ -220,8 +220,13 @@ runs from any directory.
 **Part A** looks for signs of a break-in: logins and failed attempts, new
 accounts and sudo rights, SSH keys, cron/systemd/PAM persistence, odd
 processes and connections, unknown SUID programs, package files that no longer
-match their checksums, and the auditd trail. **Part B** lists what needs fixing:
-pending security updates, reboots, automatic updates, the SSH config, firewall
+match their checksums, and the auditd trail. **Part B** lists what needs fixing.
+It starts with whether you can still get in after a reboot: when SSH is closed to
+the internet, Tailscale must be installed, start at boot, stay logged in (no
+expiring key, no in-memory state, no "shields up") and be allowed through the
+firewall, and at least one account must be able to log in with a key and use
+sudo. Anything missing is a CRITICAL lockout risk. Then it covers pending
+security updates, reboots, automatic updates, the SSH config, firewall
 and Tailscale, sysctls, file permissions and passwordless sudo.
 
 A summary at the end lists every CRITICAL item, every check that could not
