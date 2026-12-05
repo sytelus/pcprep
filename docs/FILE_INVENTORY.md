@@ -68,7 +68,8 @@ mac/verify_setup.sh
 
 This set provides the orchestrator, shared functions, Homebrew manifests,
 Python/AI setup and checks, macOS defaults/revert, shell/prompt fragments, and
-verification. `mac/error.txt` is empty. The existing README is detailed but has
+verification. The unused `mac/Brewfile.cask` and empty `mac/error.txt` were
+subsequently removed. At review time the README was detailed but had
 hard-coded local links tracked in the root TODO.
 
 ## Root smoke scripts (2)

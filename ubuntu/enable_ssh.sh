@@ -6,15 +6,19 @@ name=${0##*/}
 ufw_cmd=(ufw)
 if (( EUID != 0 )); then ufw_cmd=(sudo ufw); fi
 tail_ips=()
+ssh_port=22
 
 usage() {
     cat <<EOF
 Usage: $name [--enable | --disable | --status | --help]
+       $name --check-tailscale PORT [LOCAL_TAILSCALE_IP]
 
   --enable   Add the unrestricted UFW allow rule for TCP/22 (also the default).
   --disable  Allow TCP/22 on tailscale0 and UDP/41641, then remove the
              unrestricted TCP/22 allow rule. Additional SSH rules are reported.
   --status   Show UFW policy, local TCP/22 listeners, Tailscale and this session.
+  --check-tailscale  Read-only check of UFW policy, Tailscale and a listener on PORT.
+             An optional address must be a usable local Tailscale destination.
   --help     Show this help.
 
 Changes require active UFW. Run --disable with a working tailnet login.
@@ -64,8 +68,8 @@ require_active() {
 # from Anywhere is the rule this script deletes. Other possible matches are
 # evidence to show the operator, including app profiles, port ranges and LIMIT.
 ssh_rules() {
-    awk -v query="$1" -v local_ips="${tail_ips[*]}" '
-        function includes_22(dest,    words,n,ports,i,ends,p) {
+    awk -v query="$1" -v ssh_port="$ssh_port" -v local_ips="${tail_ips[*]}" '
+        function includes_port(dest,    words,n,ports,i,ends,p) {
             sub(/ *\(.*/, "", dest)
             n = split(dest, words, " ")
             p = words[n]
@@ -76,7 +80,7 @@ ssh_rules() {
             n = split(p, ports, ",")
             for (i = 1; i <= n; i++) {
                 split(ports[i], ends, ":")
-                if (ends[1]+0 <= 22 && (ends[2] == "" ? ends[1] : ends[2])+0 >= 22) return 1
+                if (ends[1]+0 <= ssh_port && (ends[2] == "" ? ends[1] : ends[2])+0 >= ssh_port) return 1
             }
             return 0
         }
@@ -93,8 +97,8 @@ ssh_rules() {
             gsub(/ \(v6\)/, "", source)
             split(dest, target, / on /)
             iface = target[2]
-            if (!includes_22(target[1])) next
-            exact = (target[1] == "22/tcp" && action[1] == "ALLOW" && source == "Anywhere")
+            if (!includes_port(target[1])) next
+            exact = (target[1] == ssh_port "/tcp" && action[1] == "ALLOW" && source == "Anywhere")
             public_rule = (exact && iface == "")
             tail_rule = (exact && iface == "tailscale0")
             if ((query == "public" && public_rule) || (query == "tailnet" && tail_rule))
@@ -107,17 +111,19 @@ ssh_rules() {
             sub(/ *\(.*/, "", port)
             any_dest = (port ~ /^(Anywhere|[0-9]+(:[0-9]+)?(,[0-9]+(:[0-9]+)?)*)(\/tcp)?$/)
             any_source = (source ~ /^Anywhere(\/tcp)?([[:space:]]+\((log|log-all)\))?$/)
+            tail_grant = (iface == "tailscale0" && any_dest && action[1] ~ /^(ALLOW|LIMIT)$/)
+            if (query == "tailnet-access" && tail_grant) found[family] = 1
             if (action[1] ~ /^(DENY|REJECT)$/ && any_dest && any_source) {
                 tail_family = (family == "IPv6" ? local_ips ~ /:/ : local_ips ~ /\./)
                 if (query == "tailnet-block" && tail_family && !tail_seen[family] &&
                     (iface == "" || iface == "tailscale0")) print row
                 if (query == "public-block" && !public_seen[family] && iface == "") print row
             }
-            if (tail_rule) tail_seen[family] = 1
+            if (tail_grant && any_source && action[1] == "ALLOW") tail_seen[family] = 1
             if (public_rule) public_seen[family] = 1
         }
         END {
-            if (query == "public" || query == "tailnet") {
+            if (query == "public" || query == "tailnet" || query == "tailnet-access") {
                 if (found["IPv4"]) printf "IPv4"
                 if (found["IPv6"]) printf "%sIPv6", found["IPv4"] ? " " : ""
             }
@@ -143,26 +149,26 @@ report_firewall() {
 
 report_listeners() {
     local listeners
-    if listeners=$(ss -H -ltn 'sport = :22'); then
+    if listeners=$(ss -H -ltn "sport = :$ssh_port"); then
         listen_addresses=$(awk 'NF {print $4}' <<< "$listeners") || return "$?"
         if [[ -n $listen_addresses ]]; then
-            printf 'Local TCP/22 listening addresses:\n%s\n' "$listen_addresses"
+            printf 'Local TCP/%s listening addresses:\n%s\n' "$ssh_port" "$listen_addresses"
         else
-            echo 'Local TCP/22 listeners: none.'
+            echo "Local TCP/$ssh_port listeners: none."
         fi
     else
-        echo 'Local TCP/22 listeners: UNKNOWN (ss failed).' >&2
+        echo "Local TCP/$ssh_port listeners: UNKNOWN (ss failed)." >&2
         return 1
     fi
 }
 
 listens_on() {
-    local addr=$1 endpoint wildcard='0.0.0.0:22'
-    if [[ $addr == *:* ]]; then wildcard='[::]:22'; fi
+    local addr=$1 endpoint wildcard="0.0.0.0:$ssh_port"
+    if [[ $addr == *:* ]]; then wildcard="[::]:$ssh_port"; fi
     while IFS= read -r endpoint; do
         endpoint=${endpoint//%tailscale0/}
-        if [[ $endpoint == '*:22' || $endpoint == "$wildcard" ||
-              $endpoint == "$addr:22" || $endpoint == "[$addr]:22" ]]; then return 0; fi
+        if [[ $endpoint == "*:$ssh_port" || $endpoint == "$wildcard" ||
+              $endpoint == "$addr:$ssh_port" || $endpoint == "[$addr]:$ssh_port" ]]; then return 0; fi
     done <<< "$listen_addresses"
     return 1
 }
@@ -340,6 +346,65 @@ do_disable() {
     reachability_note
 }
 
+check_tailscale_access() {
+    local destination=${1:-} families addr family
+    local -a ip6_filter=(ip6tables)
+    if (( EUID != 0 )); then ip6_filter=(sudo ip6tables); fi
+    require_active
+    if [[ ! $incoming_policy =~ ^(deny|reject)$ || -n $public_families || -n $other_allows ]]; then
+        printf 'Error: UFW must deny or reject unmatched incoming traffic and restrict TCP/%s to tailscale0.\n%s\n' \
+            "$ssh_port" "$firewall_report" >&2
+        return 1
+    fi
+    report_tailscale
+    if (( ${#tail_ips[@]} == 0 )); then echo 'Error: no working tailscale0 address.' >&2; return 1; fi
+    if [[ $ssh_port == 22 ]]; then
+        # The native Tailscale SSH server intercepts tailnet TCP/22 before sshd.
+        # Consume preferences locally and print only the SSH setting.
+        tailscale debug prefs | python3 -c '
+import json, sys
+enabled = json.load(sys.stdin).get("RunSSH")
+if enabled is True:
+    sys.exit("Error: Tailscale SSH handles tailnet TCP/22. This hardener needs a system OpenSSH login.")
+if enabled is not False:
+    sys.exit("Error: could not verify which SSH server handles tailnet TCP/22.")
+'
+    fi
+    families=$(ssh_rules tailnet-access)
+    # UFW may show no v6 user rules even when it correctly drops incoming v6.
+    # Check the live filter. A v4-only tailnet setup needs no new v6 allow rule.
+    if [[ -r /proc/net/if_inet6 ]] && read -r _ < /proc/net/if_inet6; then
+        if ! "${ip6_filter[@]}" -S INPUT | awk '
+            $0 == "-P INPUT DROP" { drop = 1 }
+            $0 == "-A INPUT -j ufw6-before-input" { ufw = 1 }
+            END { exit !(drop && ufw) }
+        '; then
+            echo 'Error: IPv6 is active. Cannot verify a restrictive live IPv6 UFW input policy.' >&2
+            return 1
+        fi
+    fi
+    check_prior_blocks tailnet
+    report_listeners
+    for addr in "${tail_ips[@]}"; do
+        family=IPv4
+        if [[ $addr == *:* ]]; then family=IPv6; fi
+        if [[ $families == *"$family"* && ( -z $destination || $addr == "$destination" ) ]] && listens_on "$addr"; then
+            printf 'Verified UFW SSH restrictions and a listener on Tailscale address %s port %s.\n' "$addr" "$ssh_port"
+            return
+        fi
+    done
+    echo "Error: no matching UFW allow rule and SSH listener for ${destination:-a local Tailscale address}." >&2
+    return 1
+}
+
+if [[ ${1:-} == --check-tailscale ]]; then
+    if (( $# < 2 || $# > 3 )) || [[ ! $2 =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$2 > 65535 )); then
+        usage >&2; exit 2
+    fi
+    ssh_port=$2
+    check_tailscale_access "${3:-}"
+    exit
+fi
 if (( $# > 1 )); then usage >&2; exit 2; fi
 if (( $# == 0 )); then set -- --enable; fi
 case $1 in

@@ -20,13 +20,14 @@ class PrepareVpsTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.log = self.root / "calls"
         self.env = {"HOME": str(self.root), "PATH": f"{self.root}:/usr/bin:/bin",
-                    "CALLS": str(self.log), "NO_NET": "0", "SSH_PORT": "2222"}
+                    "CALLS": str(self.log), "NO_NET": "0", "SSH_ACCESS_MODE": "direct", "SSH_PORT": "2222"}
         for name in ("prepare_new_vps.sh", "bootstrap_options.sh"):
             shutil.copyfile(HERE / name, self.root / name)
         self.stub("id", 'case $1 in -u) echo 1000;; -un) echo tester;; esac')
         self.stub("sudo", """
 if [[ $1 == --preserve-env=* ]]; then
     [[ ,${1#*=}, == *,SSH_PORT,* ]] || exit 60
+    [[ ,${1#*=}, == *,SSH_ACCESS_MODE,* ]] || exit 60
     shift
 fi
 export FIXTURE_USER=root

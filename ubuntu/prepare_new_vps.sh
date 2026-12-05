@@ -51,7 +51,7 @@ sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y \
 echo "Running VPS hardening with sudo. Keep this session open."
 echo "If SSH changes are staged, use the printed command in a second SSH login within 10 minutes."
 # Forward the hardener's supported options through sudo. Sudo sets SUDO_USER to the invoking admin.
-hardening_env=SSH_CONNECTION,SSH_ALLOWED_USER,SSH_PORT,AUTO_REBOOT,AUTO_REBOOT_TIME,RECIDIVE,VPS_KEEP_UNITS,AGENT_USERS,TUNNEL_HOSTNAME,NO_COLOR
+hardening_env=SSH_CONNECTION,SSH_ALLOWED_USER,SSH_ACCESS_MODE,SSH_PORT,AUTO_REBOOT,AUTO_REBOOT_TIME,RECIDIVE,VPS_KEEP_UNITS,AGENT_USERS,TUNNEL_HOSTNAME,NO_COLOR
 hardening_env+=,FAIL2BAN_IGNOREIP,FAIL2BAN_MAXRETRY,FAIL2BAN_FINDTIME,FAIL2BAN_BANTIME
 hardening_env+=,FAIL2BAN_RECIDIVE_MAXRETRY,FAIL2BAN_RECIDIVE_FINDTIME,FAIL2BAN_RECIDIVE_BANTIME
 harden_status=0

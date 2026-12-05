@@ -1,4 +1,5 @@
 """VPS access regressions. These tests never change the host firewall or SSH service."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -93,18 +94,124 @@ ufw allow 60000:61000/udp"""
             m.enter_context(patch.object(access, "DROP", drop))
             m.enter_context(patch.object(access, "PENDING", folder / "pending"))
             m.enter_context(patch.object(access, "active", return_value=True))
-            m.enter_context(patch.dict(os.environ, SSH_PORT=""))
+            m.enter_context(patch.dict(os.environ, SSH_PORT="", clear=True))
             responses = {("sshd", "-T"): "port 22\nallowusers dev shitals",
-                         ("ufw", "status", "verbose"): "Status: active\nDefault: deny (incoming), allow (outgoing)",
-                         ("ufw", "show", "added"): "ufw allow OpenSSH"}
-            m.enter_context(patch.object(access, "run", side_effect=lambda *a, **kw: responses[a]))
+                         ("ufw", "status", "verbose"): "Status: active\nDefault: reject (incoming), deny (outgoing)",
+                         ("ufw", "show", "added"): "ufw allow in on tailscale0 to any port 22 proto tcp"}
+            command = m.enter_context(patch.object(access, "run", side_effect=lambda *a, **kw: responses[a]))
             m.enter_context(patch.object(access, "validate"))
             m.enter_context(patch.object(access, "check_listeners"))
             m.enter_context(patch.object(access, "provider_users", return_value=["ubuntu"]))
             disable = m.enter_context(patch.object(access, "disable_provider_users"))
-            access.stage(folder, "shitals")
-            self.assertEqual(list(folder.iterdir()), [drop])
-            disable.assert_called_once_with(["ubuntu"])
+            for mode in ("preserve", "direct"):
+                with self.subTest(mode=mode), patch.dict(os.environ, SSH_ACCESS_MODE=mode):
+                    command.reset_mock()
+                    access.stage(folder, "shitals")
+                    self.assertEqual(list(folder.iterdir()), [drop])
+                    disable.assert_called_with(["ubuntu"])
+                    if mode == "preserve":
+                        command.assert_called_once_with("sshd", "-T", capture=True)
+
+    def test_access_modes_refuse_inactive_openssh_and_unmanaged_port_changes(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(access.access_mode(), "preserve")
+            os.environ["SSH_ACCESS_MODE"] = "typo"
+            with self.assertRaisesRegex(ValueError, "SSH_ACCESS_MODE"):
+                access.access_mode()
+        with patch.object(access, "run") as command, patch.object(access, "active", return_value=False):
+            for mode in ("preserve", "tailscale", "direct"):
+                with self.assertRaisesRegex(ValueError, "OpenSSH is stopped"):
+                    access.check_access_route(mode, "22", "22")
+            command.assert_not_called()
+        with patch.object(access, "active", return_value=True), patch.object(access, "run") as command:
+            for mode in ("preserve", "tailscale"):
+                with self.assertRaisesRegex(ValueError, "migration requires"):
+                    access.check_access_route(mode, "22", "2222")
+            command.assert_not_called()
+
+    def test_managed_ssh_file_retains_operator_restrictions_and_accepts_older_releases(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(access, "DROP", Path(tmp) / "ssh.conf"):
+            legacy = access.POLICY.split("PermitEmptyPasswords")[0] + "Port 2222\n"
+            access.DROP.write_text(legacy)
+            self.assertEqual(access.managed_ssh_policy("2222"), legacy)
+            for line in ("ListenAddress 100.64.0.10", "MaxAuthTries 1", "AllowUsers admin@100.64.*"):
+                access.DROP.write_text(legacy + line + "\n")
+                with self.assertRaisesRegex(ValueError, line.split()[0]):
+                    access.managed_ssh_policy("2222")
+                self.assertEqual(access.DROP.read_text(), legacy + line + "\n")
+
+    def test_only_explicit_direct_mode_can_open_or_enable_an_empty_firewall(self):
+        for mode in ("preserve", "direct"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
+                folder = Path(tmp)
+                drop, defaults = folder / "ssh-policy", folder / "ufw-defaults"
+                drop.write_text(access.POLICY)
+                defaults.write_text('DEFAULT_INPUT_POLICY="REJECT"\nDEFAULT_OUTPUT_POLICY="DROP"\n')
+                mocks.enter_context(patch.multiple(access, DROP=drop, PENDING=folder / "pending", UFW=[defaults]))
+                mocks.enter_context(patch.dict(os.environ, SSH_ACCESS_MODE=mode, clear=True))
+                for attr in ("validate", "reload_ssh", "check_listeners", "active"):
+                    mocks.enter_context(patch.object(access, attr, return_value=True))
+                mocks.enter_context(patch.object(access, "approved_users", return_value=["admin"]))
+                mocks.enter_context(patch.object(access, "provider_users", return_value=[]))
+                statuses = iter(["Status: inactive", "Status: active\nDefault: reject (incoming), deny (outgoing)"])
+                calls = []
+
+                def command(*args, capture=False):
+                    calls.append(args)
+                    if args == ("sshd", "-T"):
+                        return "port 22\nallowusers admin"
+                    if args == ("ufw", "status", "verbose"):
+                        return next(statuses)
+                    return ""
+
+                mocks.enter_context(patch.object(access, "run", side_effect=command))
+                access.stage(folder, "admin")
+                rules = [c[1:] for c in calls if c[0] == "ufw"]
+                if mode == "direct":
+                    self.assertEqual(rules, [("status", "verbose"), ("show", "added"),
+                                             ("allow", "22/tcp", "comment", access.TAG),
+                                             ("--force", "enable"), ("status", "verbose")])
+                    self.assertTrue(access.PENDING.is_file())
+                else:
+                    self.assertEqual(rules, [])
+                    self.assertFalse(access.PENDING.exists())
+
+    def test_tailnet_confirmation_rechecks_destination_before_disarming_rollback(self):
+        folder = Path("/root/example")
+        state = dict(admin="admin", new="22", original="", ready_ticks=1, mode="tailscale", migrate=False)
+        with patch.dict(os.environ, SUDO_USER="admin"), patch.object(access, "fresh_ssh_session", return_value=True), \
+             patch.object(access, "run", side_effect=ValueError("wrong route")) as command, \
+             patch.object(access, "finish") as finish:
+            with self.assertRaisesRegex(ValueError, "wrong route"):
+                access.confirm(folder, state, "192.0.2.1 43210 192.0.2.2 22")
+            command.assert_called_once_with("bash", str(folder / "enable_ssh.sh"), "--check-tailscale", "22",
+                                            "192.0.2.2")
+            finish.assert_not_called()
+
+    def test_tailnet_stage_and_confirm_use_the_recovery_copy_without_touching_ufw(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as mocks:
+            root = Path(tmp)
+            backup = root / "backup"
+            backup.mkdir()
+            mocks.enter_context(patch.multiple(access, DROP=root / "policy", PENDING=root / "pending"))
+            mocks.enter_context(patch.dict(os.environ, SSH_ACCESS_MODE="tailscale", SUDO_USER="admin", clear=True))
+            for attr in ("active", "validate", "reload_ssh", "check_listeners", "fresh_ssh_session"):
+                mocks.enter_context(patch.object(access, attr, return_value=True))
+            mocks.enter_context(patch.object(access, "approved_users", return_value=["admin"]))
+            mocks.enter_context(patch.object(access, "provider_users", return_value=[]))
+            command = mocks.enter_context(patch.object(access, "run", return_value="port 22\nallowusers admin"))
+            access.stage(backup, "admin")
+            state = json.loads((backup / "access.json").read_text())
+            self.assertEqual(state["mode"], "tailscale")
+            self.assertFalse(state["firewall"])
+            self.assertEqual(state["backups"], {str(access.DROP): None})
+            verifier = backup / "enable_ssh.sh"
+            self.assertEqual(verifier.read_bytes(), Path(access.__file__).with_name(verifier.name).read_bytes())
+            self.assertTrue(access.PENDING.is_file())
+            access.confirm(backup, state, "100.64.0.2 44444 100.64.0.8 22")
+            command.assert_any_call("bash", str(verifier), "--check-tailscale", "22", "100.64.0.8")
+            self.assertFalse(any(call.args[0] == "ufw" for call in command.call_args_list))
+            self.assertFalse(access.PENDING.exists())
 
     def test_match_blocks_name_single_accounts_only(self):
         text = """Port 22

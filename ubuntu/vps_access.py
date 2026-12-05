@@ -1,5 +1,16 @@
 #!/usr/bin/python3
-"""Stage VPS login changes, then confirm them from a new SSH session."""
+"""Protect access while vps_harden.sh changes Ubuntu's OpenSSH configuration.
+
+The hardener calls preflight before host changes and stage as its last phase.
+Stage snapshots the files it will change and arms a one-time, ten-minute
+systemd rollback before applying them. Keep the original login open. From a
+new OpenSSH login as the selected admin, run the confirm command printed by
+stage, using the recovery copy of this helper in /root/vps_setup_backup_*.
+A run with no staged access changes needs no timer. Confirmation or a verified
+rerun locks eligible cloud-image accounts. Earlier host phases have their own
+backups and are outside this transaction. See docs/UBUNTU.md for access modes.
+"""
+import argparse
 import fnmatch
 import json
 import os
@@ -184,6 +195,12 @@ def provider_users(keep):
             if (entry := local_user(name)) and entry.pw_uid >= 1000]
 
 
+def list_provider_users(admin):
+    names = provider_users([*approved_users(admin), os.environ.get("SUDO_USER", "")])
+    print("Provider accounts selected for disabling: " + (", ".join(names) or "none"))
+    return names
+
+
 def disable_provider_users(names):
     # Disable without deleting: lock the password, expire the account (which
     # also blocks SSH keys through PAM) and remove the login shell.
@@ -197,6 +214,58 @@ def port_number(text):
     if not re.fullmatch(r"[1-9][0-9]{0,4}", text) or int(text) > 65535:
         raise ValueError(f"Invalid TCP port: {text}")
     return text
+
+
+def access_mode():
+    mode = os.environ.get("SSH_ACCESS_MODE", "preserve")
+    if mode not in ("preserve", "tailscale", "direct"):
+        raise ValueError("SSH_ACCESS_MODE must be preserve, tailscale or direct.")
+    return mode
+
+
+def check_access_route(mode, old, new):
+    if not active("ssh.socket") and not active("ssh.service"):
+        raise ValueError("OpenSSH is stopped. An active ssh.service or ssh.socket is required. "
+                         "Tailscale's built-in SSH server is managed separately.")
+    if mode != "direct" and old != new:
+        raise ValueError("SSH_PORT migration requires SSH_ACCESS_MODE=direct. "
+                         "Keep the current port to preserve your firewall.")
+    if mode == "tailscale":
+        run("bash", str(Path(__file__).with_name("enable_ssh.sh")), "--check-tailscale", old)
+
+
+def managed_ssh_policy(port):
+    if DROP.is_symlink():
+        raise ValueError(f"Refusing to replace symlink {DROP}.")
+    if not DROP.exists():
+        return ""
+    owned = read(DROP)
+    marker, *directives = POLICY.splitlines()
+    if not owned.startswith(marker + "\n"):
+        raise ValueError(f"Existing operator configuration at {DROP}.")
+    # Older pcprep versions emitted a subset of today's directives. Anything
+    # else, including a ListenAddress binding or tighter limit, belongs to the operator.
+    expected = {*directives, f"Port {port}"}
+    for line in owned.splitlines()[1:]:
+        directive = line.partition("#")[0].strip()
+        if directive and directive not in expected:
+            raise ValueError(f"Local SSH setting {directive.split()[0]} in {DROP}. "
+                             "Keeping the file intact. Review the customization before hardening.")
+    return owned
+
+
+def ufw_policy():
+    """Read the active incoming default or UFW's saved default when inactive."""
+    status = run("ufw", "status", "verbose", capture=True)
+    if status.splitlines()[:1] == ["Status: active"]:
+        match = re.search(r"^Default: (allow|deny|reject) \(incoming\),", status, re.M)
+        if match:
+            return True, match[1]
+    elif status.splitlines()[:1] == ["Status: inactive"]:
+        match = re.search(r'^DEFAULT_INPUT_POLICY="?(ACCEPT|DROP|REJECT)"?\s*$', read(UFW[0]), re.M)
+        if match:
+            return False, {"ACCEPT": "allow", "DROP": "deny", "REJECT": "reject"}[match[1]]
+    raise ValueError("Could not determine UFW's incoming policy. Inspect sudo ufw status verbose and /etc/default/ufw.")
 
 
 def ssh_ports(config):
@@ -288,6 +357,12 @@ def firewall_plan(output, old, new, enabled):
     return adds, cleanup
 
 
+def direct_firewall_plan(old, new):
+    enabled, incoming = ufw_policy()
+    adds, cleanup = firewall_plan(run("ufw", "show", "added", capture=True), old, new, enabled)
+    return enabled, incoming, adds, cleanup
+
+
 def reload_ssh(socket, ports_changed):
     run("sshd", "-t")
     if socket and ports_changed:
@@ -364,7 +439,8 @@ def finish(state):
 
 
 def restore(folder, state):
-    print("Restoring previous SSH and firewall settings.", flush=True)
+    scope = "SSH and firewall settings" if state["firewall"] else "SSH settings"
+    print(f"Restoring previous {scope}.", flush=True)
     if state["firewall"] and not state["enabled"]:
         run("ufw", "--force", "disable")
     for name, backup in state["backups"].items():
@@ -379,7 +455,7 @@ def restore(folder, state):
     if state["migrate"]:
         run("fail2ban-client", "reload", "--restart", "sshd")
     finish(state)
-    print("Previous SSH and firewall settings restored.")
+    print(f"Previous {scope} restored.")
 
 
 def fresh_ssh_session(ready_ticks):
@@ -402,6 +478,8 @@ def confirm(folder, state, connection):
         parts[3] != state["new"] or connection == state["original"] or
         not fresh_ssh_session(state["ready_ticks"])):
         raise ValueError("Confirm using sudo in a new SSH connection on the target port.")
+    if state.get("mode") == "tailscale":
+        run("bash", str(folder / "enable_ssh.sh"), "--check-tailscale", state["new"], parts[2])
     if state["migrate"]:
         write(DROP, state["final"])
         validate([state["new"]], state["admin"], state["new"])
@@ -419,20 +497,18 @@ def confirm(folder, state, connection):
 def stage(folder, admin):
     if PENDING.exists():
         raise ValueError("Finish the pending SSH change or wait for its rollback timer.")
-    if not active("ssh.socket") and not active("ssh.service"):
-        raise ValueError("Start the configured SSH service or socket first.")
+    mode = access_mode()
     global_config = run("sshd", "-T", capture=True)
     ports = ssh_ports(global_config)
     if len(ports) != 1:
         raise ValueError("Multiple existing SSH ports require an explicit operator migration.")
     old = port_number(ports.pop())
     new = port_number(os.environ.get("SSH_PORT") or old)
+    check_access_route(mode, old, new)
     migrate = old != new
     if migrate and run("ss", "-H", "-ltn", f"sport = :{new}", capture=True).strip():
         raise ValueError(f"TCP {new} is already in use.")
-    owned = read(DROP)
-    if DROP.exists() and not owned.startswith("# Managed by pcprep vps_setup.sh\n"):
-        raise ValueError(f"Existing operator configuration at {DROP}")
+    owned = managed_ssh_policy(old)
     final = POLICY
     if migrate or re.search(r"(?m)^Port ", owned):
         final += f"Port {new}\n"
@@ -449,7 +525,7 @@ def stage(folder, admin):
     if missing:
         changes[USERS] = read(USERS) + f"\nAllowUsers {' '.join(missing)}\n"
         print("SSH allowlist adds: " + " ".join(missing))
-    providers = provider_users([*approved_users(admin), os.environ.get("SUDO_USER", "")])
+    providers = list_provider_users(admin)
     if migrate:
         main = read(SSH)
         candidate = migrate_main(main, old)
@@ -460,22 +536,31 @@ def stage(folder, admin):
         if port_line not in current_jail:
             raise ValueError("Cannot identify the managed SSH jail port.")
         changes[JAIL] = current_jail.replace(port_line, f"port = {old},{new}\n", 1)
-    status = run("ufw", "status", "verbose", capture=True)
-    enabled = "Status: active" in status
-    adds, cleanup = firewall_plan(run("ufw", "show", "added", capture=True), old, new, enabled)
-    firewall = bool(adds or not enabled or "deny (incoming), allow (outgoing)" not in status)
+    adds, cleanup = [], []
+    enabled = firewall = set_incoming_deny = False
+    if mode == "direct":
+        enabled, incoming, adds, cleanup = direct_firewall_plan(old, new)
+        set_incoming_deny = incoming == "allow"
+        firewall = bool(adds or not enabled or set_incoming_deny)
+    else:
+        print(f"{mode} mode: keeping the current SSH port, UFW rules, defaults and activation state.")
     if not changes and not firewall:
         validate([new], admin, new)
         check_listeners([new])
-        print("SSH access and firewall already configured.")
+        print(f"OpenSSH configuration and listener verified on TCP {new}.")
         disable_provider_users(providers)
         return
     print(f"Staging SSH on TCP {new}" + (f" alongside the current port {old}." if migrate else "."))
     for path in changes:
         print(f"  Update {path}")
     if firewall:
-        print("  Verify incoming-deny/outgoing-allow UFW defaults and preserve SSH source restrictions.")
-    state = dict(old=old, new=new, final=final, migrate=migrate, enabled=enabled,
+        for rule in adds:
+            print("  Apply: ufw " + shlex.join(rule))
+        if set_incoming_deny:
+            print("  Set the default incoming UFW policy to deny.")
+        if not enabled:
+            print("  Enable UFW with its saved outgoing policy.")
+    state = dict(old=old, new=new, final=final, migrate=migrate, enabled=enabled, mode=mode,
                  socket=active("ssh.socket"), admin=admin, firewall=firewall, cleanup=cleanup,
                  original=os.environ.get("SSH_CONNECTION", ""), backups={}, providers=providers,
                  unit="pcprep-vps-" + folder.name.replace("_", "-"))
@@ -490,6 +575,8 @@ def stage(folder, admin):
         state["backups"][str(path)] = backup
     helper = folder / "vps_access.py"
     shutil.copyfile(__file__, helper)
+    if mode == "tailscale":
+        shutil.copyfile(Path(__file__).with_name("enable_ssh.sh"), folder / "enable_ssh.sh")
     write(folder / "access.json", json.dumps(state))
     run("systemd-run", "--unit=" + state["unit"], "--on-active=10min",
         "--timer-property=AccuracySec=1s", "/usr/bin/python3", str(helper), "rollback", str(folder))
@@ -504,13 +591,13 @@ def stage(folder, admin):
         if firewall:
             for rule in adds:
                 run("ufw", *rule)
-            run("ufw", "default", "deny", "incoming")
-            run("ufw", "default", "allow", "outgoing")
+            if set_incoming_deny:
+                run("ufw", "default", "deny", "incoming")
             if not enabled:
                 run("ufw", "--force", "enable")
-            applied = run("ufw", "status", "verbose", capture=True)
-            if "Status: active" not in applied or "deny (incoming), allow (outgoing)" not in applied:
-                raise ValueError("UFW did not activate the requested default policies.")
+            applied, incoming = ufw_policy()
+            if not applied or incoming not in ("deny", "reject"):
+                raise ValueError("UFW did not activate a restrictive incoming policy.")
             if migrate:
                 for path in (Path("/etc/ufw/user.rules"), Path("/etc/ufw/user6.rules")):
                     rules = read(path)
@@ -523,40 +610,84 @@ def stage(folder, admin):
     except BaseException:
         restore(folder, state)
         raise
+    target = "<Tailscale-IP-or-MagicDNS-name>" if mode == "tailscale" else "<server>"
     print(f"\nWithin 10 minutes open a NEW connection from your computer:\n"
-          f"  ssh -S none -o PreferredAuthentications=publickey -p {new} {admin}@<server>\n"
+          f"  ssh -S none -o PreferredAuthentications=publickey -p {new} {admin}@{target}\n"
           f"Then run in that session:\n  sudo /usr/bin/python3 {helper} confirm {folder} "
           '"$SSH_CONNECTION"\nOtherwise previous access is restored automatically.')
 
 
 def main():
     import fcntl
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    for name, help_text in (("preflight", "check access mode, route and admin key without making changes"),
+                            ("check-key", "verify the admin has a usable authorized public key")):
+        cmd = commands.add_parser(name, help=help_text)
+        cmd.add_argument("admin")
+        cmd.add_argument("port", type=port_number)
+    cmd = commands.add_parser("list-provider-users", help="show which accounts hardening would disable")
+    cmd.add_argument("admin", help="the same non-root administrator selected for hardening")
+    for name, help_text in (("stage", "stage access changes (called by vps_harden.sh)"),
+                            ("confirm", "keep a staged change from the new admin SSH login"),
+                            ("rollback", "restore pending access changes from their backup")):
+        cmd = commands.add_parser(name, help=help_text)
+        cmd.add_argument("folder", type=Path, help="private backup directory created by the hardener")
+        if name == "stage":
+            cmd.add_argument("admin")
+        elif name == "confirm":
+            cmd.add_argument("connection", help='the new login session value of "$SSH_CONNECTION"')
+    args = parser.parse_args()
     if os.geteuid() != 0:
         sys.exit("Run via sudo.")
     os.environ["LC_ALL"] = "C"
-    action, directory, *extra = sys.argv[1:]
-    if action == "check-key":
-        check_admin_key(directory, extra[0])
+    if args.action == "list-provider-users":
+        account = pwd.getpwnam(args.admin)
+        if account.pw_uid == 0:
+            raise ValueError("Choose the non-root admin who will run the hardener.")
+        list_provider_users(args.admin)
         return
-    folder = Path(directory)
+    if args.action in ("preflight", "check-key"):
+        if args.action == "preflight":
+            mode = access_mode()
+            new = port_number(os.environ.get("SSH_PORT") or args.port)
+            print(f"Checking {mode} access mode for OpenSSH on TCP {args.port}.", flush=True)
+            check_access_route(mode, args.port, new)
+            managed_ssh_policy(args.port)
+            if mode == "direct":
+                enabled, incoming, adds, _ = direct_firewall_plan(args.port, new)
+                for rule in adds:
+                    print("Planned firewall rule: ufw " + shlex.join(rule))
+                if not enabled:
+                    print("Direct mode will enable UFW.")
+                if incoming == "allow":
+                    print("Direct mode will set the default incoming UFW policy to deny.")
+            elif mode == "preserve":
+                status = run("ufw", "status", "verbose", capture=True)
+                print(status.rstrip())
+                if status.splitlines()[:1] == ["Status: inactive"]:
+                    print("WARNING: UFW is inactive and will stay inactive in preserve mode. "
+                          "Use direct mode to configure UFW on a fresh direct-SSH VPS.")
+            list_provider_users(args.admin)
+        check_admin_key(args.admin, args.port)
+        return
+    folder = args.folder
     with open("/run/pcprep-add-user.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if action == "stage":
-            stage(folder, extra[0])
+        if args.action == "stage":
+            stage(folder, args.admin)
         elif read(PENDING) == str(folder):
             state = json.loads((folder / "access.json").read_text())
-            if action == "rollback":
+            if args.action == "rollback":
                 restore(folder, state)
-            elif action == "confirm":
-                confirm(folder, state, extra[0])
             else:
-                raise ValueError("Unknown operation")
-        elif action != "rollback":
+                confirm(folder, state, args.connection)
+        elif args.action != "rollback":
             sys.exit("This change is no longer pending.")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))

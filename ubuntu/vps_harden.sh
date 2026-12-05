@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Harden a prepared Ubuntu 24.04/26.04 VPS. Keep your existing SSH session open.
-# Run as your admin: sudo bash ubuntu/vps_harden.sh
+# Run as your admin: sudo bash ubuntu/vps_harden.sh (preserves the host firewall).
+# From a tailnet login: sudo --preserve-env=SSH_CONNECTION SSH_ACCESS_MODE=tailscale bash ubuntu/vps_harden.sh
 # Account selection, options, recovery and guide conflicts are in docs/UBUNTU.md.
 
 print_plan() {
@@ -25,12 +26,12 @@ System changes made as needed
 - Require SSH keys by default and block direct root login.
 - Limit SSH sign-in attempts, connections awaiting login and timeouts for unresponsive clients.
 - Log the fingerprint of the SSH key used for each login.
-- Disable SSH agent and X11 forwarding, tunnel devices and publicly bound reverse forwards by default.
+- Block SSH agent forwarding, X11 forwarding, tunnel devices and public reverse forwards by default.
 - Include the admin in the SSH allowlist and users with their own SSH rules when creating a new list.
-- Move SSH to a different port if requested through SSH_PORT.
-- Enable the firewall with SSH access, blocking incoming and allowing outgoing connections by default.
+- In direct mode, enable UFW if needed and restrict unmatched incoming connections.
+- In direct mode, add an SSH rule on a fresh firewall or migrate it to the requested SSH_PORT.
 - Set a 10-minute rollback timer for access changes until a new admin login confirms them.
-- Disable provider logins such as ubuntu unless protected as an admin or by a per-user SSH rule.
+- Disable eligible ubuntu and cloud-init sudo accounts, keeping their home directories.
 PLAN
 }
 
@@ -75,6 +76,7 @@ print_plan
 [[ $ID == ubuntu && ($VERSION_ID == 24.04 || $VERSION_ID == 26.04) ]] || die "Expected Ubuntu 24.04 or 26.04."
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 admin=${SSH_ALLOWED_USER:-${SUDO_USER:-}}
+export SSH_ACCESS_MODE=${SSH_ACCESS_MODE:-preserve}
 if [[ ! $admin =~ ^[a-z_][a-z0-9_-]*$ ]] || ! id -- "$admin" >/dev/null; then
     die "Set SSH_ALLOWED_USER to an existing non-root admin."
 fi
@@ -112,7 +114,7 @@ sshd -t
 effective=$(sshd -T)
 port=$(awk '$1 == "port" {print $2}' <<<"$effective" | sort -u)
 [[ $port =~ ^[0-9]+$ ]] || die "Multiple existing SSH ports require a manual migration."
-access check-key "$admin" "$port"
+access preflight "$admin" "$port"
 cp -a -- /etc/ssh /etc/sudoers.d "$backup/"
 done_phase
 
@@ -254,7 +256,7 @@ fi
 done_phase
 
 # Run last: package checks must not consume the ten-minute confirmation window.
-begin "Verify or stage SSH access and firewall policy"
+begin "Verify or stage OpenSSH access in $SSH_ACCESS_MODE mode"
 access stage "$backup" "$admin"
 if ! host_phase verify-sysctl; then
     if [[ -e /run/pcprep-vps-pending ]]; then access rollback "$backup"; fi
@@ -265,7 +267,7 @@ phase=Finished
 if [[ -e /run/pcprep-vps-pending ]]; then
     printf 'PENDING: keep this session open. Confirm from a new SSH login using the command above.\n'
 else
-    printf 'SSH and firewall verified. No access change is pending.\n'
+    printf 'OpenSSH verified in %s mode. No access change is pending.\n' "$SSH_ACCESS_MODE"
 fi
 if (( ${#findings[@]} )); then exit 2; fi
 printf 'VPS hardening phases finished.\n'

@@ -28,7 +28,9 @@ class FirewallCLI(unittest.TestCase):
         self.env = {"PATH": tmp.name, "HOME": tmp.name, "FIXTURE": tmp.name}
         for name in ("bash", "cat", "awk", "python3"):
             (self.root / name).symlink_to(shutil.which(name))
-        self.stub("sudo", 'test "$1" = ufw || exit 92\nexec "$@"')
+        self.stub("sudo", 'case "$1" in ufw|ip6tables) exec "$@" ;; *) exit 92 ;; esac')
+        self.stub("ip6tables", 'test "$*" = "-S INPUT" || exit 91\ncat "$FIXTURE/filter6"')
+        (self.root / "filter6").write_text("-P INPUT DROP\n-A INPUT -j ufw6-before-input\n")
         self.stub("ufw", """
 printf '%s\\n' "$*" >> "$FIXTURE/calls"
 if [ "$*" = "${FAIL_ON:-}" ]; then exit 37; fi
@@ -37,12 +39,16 @@ if [ "$*" = "status verbose" ]; then
     if [ -f "$FIXTURE/status.$((index+1))" ]; then echo $((index+1)) > "$FIXTURE/index"; fi
     cat "$FIXTURE/status.$index"
 fi""")
-        self.stub("ss", """test "$*" = "-H -ltn sport = :22" || exit 91
+        self.stub("ss", """test "$*" = "-H -ltn sport = :${TEST_PORT:-22}" || exit 91
 cat "$FIXTURE/listeners" """)
         self.stub("ip", """test "$*" = "-o addr show dev tailscale0 up" || exit 91
 cat "$FIXTURE/addresses" """)
-        self.stub("tailscale", """test "$*" = "status --json" || exit 91
-cat "$FIXTURE/tailscale.json" """)
+        self.stub("tailscale", """case "$*" in
+    "status --json") cat "$FIXTURE/tailscale.json" ;;
+    "debug prefs") cat "$FIXTURE/prefs.json" ;;
+    *) exit 91 ;;
+esac""")
+        (self.root / "prefs.json").write_text('{"RunSSH": false}')
         self.set_tailnet()
         (self.root / "addresses").write_text(f"2: tailscale0 inet {TAIL_IP}/32 scope global\n"
                                               f"2: tailscale0 inet6 {TAIL_V6}/128 scope global\n")
@@ -139,6 +145,44 @@ cat "$FIXTURE/tailscale.json" """)
         self.assertFalse(self.writes)
         (self.root / "addresses").write_text(f"2: tailscale0 inet6 {TAIL_V6}/128 scope global\n")
         self.assertIn(f"addresses: {TAIL_V6}", self.invoke("--status"))
+
+    def test_read_only_tailnet_check_verifies_the_route_and_confirmation_address(self):
+        for port, rule in (("22", "22/tcp"), ("2222", "Anywhere")):
+            with self.subTest(port=port):
+                self.env["TEST_PORT"] = port
+                (self.root / "listeners").write_text(f"LISTEN 0 128 [::]:{port} [::]:*\n")
+                self.reports(active(TAIL4.replace("22/tcp", rule), TAIL6.replace("22/tcp", rule),
+                                    "443/tcp                    ALLOW IN    Anywhere"))
+                self.assertIn(TAIL_V6, self.invoke("--check-tailscale", port, TAIL_V6))
+                self.assertFalse(self.writes)
+                for addr in (TAIL_IP, "192.0.2.8"):
+                    self.assertIn("no matching", self.invoke("--check-tailscale", port, addr, code=1))
+                    self.assertFalse(self.writes)
+
+    def test_read_only_tailnet_check_rejects_public_or_unverified_routes(self):
+        for status in ("Status: inactive", active(TAIL4, TAIL6, policy="allow"),
+                       active(TAIL4, TAIL6, PUBLIC6),
+                       active(TAIL4, TAIL6, "20:24/tcp on eth0  LIMIT IN    192.0.2.0/24"),
+                       active(TAIL4, TAIL6, "Anywhere  ALLOW IN    Anywhere"),
+                       active("22/tcp  DENY IN    Anywhere", TAIL4, TAIL6)):
+            with self.subTest(status=status):
+                self.reports(status)
+                self.invoke("--check-tailscale", "22", code=1)
+                self.assertFalse(self.writes)
+        self.reports(active(TAIL4.replace("Anywhere", "100.64.0.7")))
+        self.assertIn("Verified UFW", self.invoke("--check-tailscale", "22"))
+        if Path("/proc/net/if_inet6").is_file() and Path("/proc/net/if_inet6").read_text().strip():
+            (self.root / "filter6").write_text("-P INPUT ACCEPT\n")
+            self.assertIn("IPv6", self.invoke("--check-tailscale", "22", code=1))
+            self.assertFalse(self.writes)
+            (self.root / "filter6").write_text("-P INPUT DROP\n-A INPUT -j ufw6-before-input\n")
+        self.reports(active(TAIL4, TAIL6))
+        (self.root / "prefs.json").write_text('{"RunSSH": true}')
+        self.assertIn("Tailscale SSH handles", self.invoke("--check-tailscale", "22", code=1))
+        self.assertFalse(self.writes)
+        self.set_tailnet(state="Stopped", online=False)
+        self.assertIn("no working tailscale0", self.invoke("--check-tailscale", "22", code=1))
+        self.assertFalse(self.writes)
 
     def test_enable_default_explicit_and_invalid_arguments(self):
         for args in ([], ["--enable"]):

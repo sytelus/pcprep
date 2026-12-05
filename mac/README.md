@@ -79,7 +79,7 @@ bash mac/verify_setup.sh
 
 - Homebrew core CLI tools from [Brewfile.core](Brewfile.core)
 - Codex / Claude / Copilot AI tools are installed immediately after the core CLI bundle so they are available early for debugging later setup failures
-- Optional GUI apps from [Brewfile.cask](Brewfile.cask)
+- Optional GUI apps include iTerm2, Visual Studio Code and Rectangle. [Setup script](prepare_new_box.sh)
 - Shared dotfiles and helper scripts via [apply_dotfiles.sh](apply_dotfiles.sh)
 - Managed `main` Python environment based on Homebrew Python 3.12 via [setup_python_ai.sh](setup_python_ai.sh)
 - Conservative macOS defaults via [apply_defaults.sh](apply_defaults.sh)

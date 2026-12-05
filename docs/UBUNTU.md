@@ -103,15 +103,17 @@ checked against a SHA-256, so a different Miniconda or Zellij version also needs
 
 ## Set up a VPS
 
-For a VPS that hosts websites through a Cloudflare Tunnel and runs coding
-agents:
+Run these steps from the non-root account you use to administer the VPS.
 
 1. **Log in with an SSH key** as your regular admin user and run `bash ubuntu/prepare_new_vps.sh`
    in that terminal. It creates `sy_agent`, `sy_dev` and `sy_deploy`, runs the server
    package setup, and upgrades the installed packages.
 2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
-   with sudo. If it stages an access change, use a second SSH login to run the
-   printed confirmation command within 10 minutes. The timer restores the previous
+   with sudo. It preserves the current firewall by default. For a fresh VPS where
+   you want UFW configured for direct SSH, start preparation with
+   `SSH_ACCESS_MODE=direct bash ubuntu/prepare_new_vps.sh`. If it stages an access
+   change, use a second SSH login to run the printed confirmation command within
+   10 minutes. The timer restores the previous
    SSH and firewall configuration if confirmation expires.
 3. **Review the security report**, which runs next in the original session.
    Its findings remain visible in the final exit status even if Git setup succeeds.
@@ -189,13 +191,16 @@ lists completed phases, findings, the private log and backups at exit.
   such a block, or an `AllowUsers` entry, before you run the script. If an
   `AllowUsers` list already exists, the script only adds your admin account to
   it.
-- **The provider's account** (such as `ubuntu`) and other cloud-init sudo
-  accounts are disabled after you confirm, but not deleted. The script prints
-  the command that turns each one back on.
-- **Firewall:** all incoming traffic is blocked except SSH, and no web ports are
-  opened, since sites arrive through the Tunnel. Keep outbound port 7844 open
-  for the Tunnel, and have apps listen on `127.0.0.1` only. Rules you added
-  yourself stay in place.
+- **Provider accounts.** The helper considers `ubuntu` and individual usernames
+  on `name ALL=...` lines in `/etc/sudoers.d/90-cloud-init-users`. Only existing
+  accounts with UID 1000 or higher qualify. It exempts the chosen admin, the user
+  who invoked sudo, and accounts with their own simple `Match User name` SSH block.
+  An `AllowUsers` entry alone grants SSH access but does not exempt a cloud-init
+  account from locking. The helper prints the selected names, locks and expires
+  those accounts and sets their shell to `/usr/sbin/nologin`. It keeps their files.
+- **Firewall.** The default preserves UFW. The access modes below control whether
+  the hardener verifies a tailnet-only route or configures UFW for direct SSH.
+  Hosting-provider firewalls and Tailscale access policies are managed separately.
 - **Fail2ban** bans an address for an hour after 5 failed SSH logins within 10
   minutes.
 - **Updates** install daily. Unattended upgrades remove unused kernels and
@@ -241,6 +246,67 @@ lists completed phases, findings, the private log and backups at exit.
   the host phases finish. Follow any pending SSH confirmation instructions
   even when exit 2 is reported.
 
+#### Choose how you reach OpenSSH
+
+| `SSH_ACCESS_MODE` | What a hardening run does |
+|---|---|
+| `preserve` (default) | Keeps the current SSH port and all UFW rules, defaults and activation state, including inactive UFW. Verifies the OpenSSH configuration and listener. Use this when another firewall or your provider controls reachability. |
+| `tailscale` | Checks that Tailscale is online, UFW has a deny or reject incoming default, and a `tailscale0` SSH rule and listener cover a tailnet address. Checks live IPv6 filtering when IPv6 is active. Stops on possible SSH allows outside the tailnet. Keeps UFW exactly as configured. Any staged change must be confirmed through the tailnet. |
+| `direct` | Configures UFW for OpenSSH. On an inactive firewall with no saved rules, it allows the SSH port from any source and enables UFW. Keeps existing source/interface restrictions and outbound policy. Supports explicit port migration. Selecting this mode on an already restricted host does not add a public exception for an existing scoped rule. |
+
+On a machine already restricted to the tailnet, keep a working login open and run
+`sudo --preserve-env=SSH_CONNECTION SSH_ACCESS_MODE=tailscale bash ubuntu/vps_harden.sh`.
+Passing `SSH_CONNECTION` lets the preflight check address-specific OpenSSH rules for this login.
+This mode expects
+ordinary OpenSSH over Tailscale. Tailscale's built-in SSH server (`tailscale set --ssh`)
+handles tailnet TCP/22 itself and uses tailnet authentication. The check stops if
+that server owns the intended route or if the system OpenSSH service and socket
+are both stopped. On TCP/22, `sudo bash ubuntu/enable_ssh.sh --status` shows the
+current configuration. The separate `--disable` action can switch an existing
+public TCP/22 allowance to `tailscale0` and allows UDP/41641 for direct Tailscale
+connections. Use it only for an intentional switch. Invoking that helper
+without arguments requests a **public** TCP/22 allow rule. A new login from
+inside and an independent connection test from outside the tailnet establish
+actual reachability. All modes stop if the pcprep SSH policy file contains a
+local setting the helper would overwrite, such as a custom `ListenAddress` or
+a tighter `MaxAuthTries`.
+
+#### What vps_access.py does
+
+`vps_harden.sh` calls `vps_access.py preflight` before changing host policy and
+`stage` in its final access phase. Preflight checks the admin's authorized public
+key and the selected route. To preview the exact provider accounts on this VPS,
+run `sudo python3 ubuntu/vps_access.py list-provider-users "$(id -un)"` from the
+same admin account. `python3 ubuntu/vps_access.py --help` lists all commands.
+
+When SSH or UFW needs to change, the helper snapshots the affected files under
+`/root/vps_setup_backup_*` and arms a ten-minute systemd timer. Leave the original
+login open, start a fresh OpenSSH connection as the selected admin and run the
+**exact confirmation command printed by the hardener** in that new session.
+It uses the helper and backup directory from this particular run. On confirmation,
+the helper completes any port migration, cancels the timer and disables eligible
+provider logins. On an already-configured run it verifies the listener and
+applies the account locks immediately. If the timer expires, the recovery copy
+restores the staged access configuration. Global `AllowAgentForwarding no`
+prevents forwarding your workstation agent into the session. Your local
+`ssh-agent` can still supply the key used to log in.
+
+#### Scheduled work and backups
+
+The hardener enables Ubuntu's `apt-daily.timer` and `apt-daily-upgrade.timer` for
+package maintenance and unattended updates. The packaged `debsums` job checks
+installed files weekly (daily if already configured). The ten-minute access
+rollback runs once for a pending change. To see this machine's timers, run
+`systemctl list-timers --all --no-pager`. `LEFT` is time until the next run.
+`systemctl cat NAME.timer NAME.service` shows the schedule and command using
+the names from the `UNIT` and `ACTIVATES` columns.
+
+The backups in `/root/vps_setup_backup_*` are local configuration snapshots
+created by hardening runs. Periodic off-server application backups, restore
+tests and uptime checks require separate configuration. Cloudflare Tunnel,
+Caddy and any hosted application are deployment-specific. The hardener installs
+no web stack or application recovery job.
+
 #### Choices retained from the existing VPS setup
 
 The [hardening checklist](../ubuntu/vps_secure.md) includes manual alternatives.
@@ -266,7 +332,7 @@ with `IdentityFile` and `IdentitiesOnly yes`.
 | Option | Effect |
 |---|---|
 | `SSH_ALLOWED_USER=<admin>` | Names the admin when you run the script from another account. By default the admin is the account that ran `sudo`. |
-| `SSH_PORT=2222` | Moves SSH to this port once a fresh login confirms it. Allow the port at your provider first. |
+| `SSH_PORT=2222` | In `SSH_ACCESS_MODE=direct`, moves OpenSSH to this port once a fresh login confirms it. Allow the intended traffic at your provider first. |
 | `AUTO_REBOOT=0` | Never reboots automatically. |
 | `AUTO_REBOOT_TIME=04:00` | Reboots at this server time instead of 03:30. |
 | `RECIDIVE=1` | Bans repeat offenders from every port for a week. |
