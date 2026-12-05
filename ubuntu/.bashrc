@@ -311,6 +311,13 @@ fi
 
 echo "REMEMBER: search for __ in .bashrc to complete setup and remove this message!!"
 
+# Remind SSH logins on a server with pcprep's VPS tools to run the read-only
+# security report. Shown once per SSH login: not in tmux/screen or nested shells.
+if [ -n "${SSH_TTY:-}" ] && [ -z "${TMUX:-}${STY:-}" ] && [ "${SHLVL:-1}" -le 1 ] &&
+    [ -x "$HOME/.local/bin/vps_sec_check.sh" ]; then
+    echo "Tip: run vps_sec_check.sh to check this server for break-ins and pending security fixes."
+fi
+
 
 # within NVidia docker, everything is installed without conda,
 # don't init conda by default or we will pick up wrong torch etc

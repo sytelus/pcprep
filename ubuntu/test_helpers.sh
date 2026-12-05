@@ -484,4 +484,19 @@ if bash "$SCRIPT_DIR/mount_cifs.sh" name '//server/share with-space' user </dev/
   exit 1
 fi
 
+# .bashrc reminds SSH logins to run vps_sec_check.sh, once per login and only
+# where the helper is installed.
+(
+  home="$TEST_ROOT/bashrc-home"
+  mkdir -p "$home/.local/bin"
+  tip() { env -i HOME="$home" PATH=/usr/bin:/bin TERM=dumb SHLVL=0 "$@" \
+            bash --rcfile "$SCRIPT_DIR/.bashrc" -i -c true 2>/dev/null | grep -c 'run vps_sec_check.sh' || true; }
+  [[ $(tip SSH_TTY=/dev/pts/9) == 0 ]]                   # helper not installed
+  install -m 0755 /dev/null "$home/.local/bin/vps_sec_check.sh"
+  [[ $(tip SSH_TTY=/dev/pts/9) == 1 ]]
+  [[ $(tip) == 0 ]]                                      # local terminal
+  [[ $(tip SSH_TTY=/dev/pts/9 TMUX=/tmp/t,1,0) == 0 ]]   # tmux pane
+  [[ $(tip SSH_TTY=/dev/pts/9 SHLVL=1) == 0 ]]           # nested shell
+)
+
 echo "helper regression tests passed"

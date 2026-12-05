@@ -1050,7 +1050,7 @@ check_access() {
     done
     if have fail2ban-client && systemctl is-active --quiet fail2ban && [[ $public != any ]]; then
         local ign; ign=$(fail2ban-client get sshd ignoreip 2>/dev/null)
-        grep -q '100.64.0.0/10' <<< "$ign" || warn "fail2ban can ban your own Tailscale address after a few failed logins (for its ban time, from every port); add 'ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48' to the [sshd] jail"
+        grep -q '100.64.0.0/10' <<< "$ign" || warn "fail2ban can ban your own Tailscale address after a few failed logins, blocking your SSH for the ban time; add 'ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 fd7a:115c:a1e0::/48' to the [sshd] jail"
     fi
     local fs use
     while read -r use fs; do

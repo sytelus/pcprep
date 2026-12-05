@@ -271,7 +271,8 @@ ubuntu/vps_sec_check.sh --since 2026-11-24
 ```
 
 `cp_dotfiles.sh` also installs it as `~/.local/bin/vps_sec_check.sh`, so it
-runs from any directory.
+runs from any directory, and the pcprep `.bashrc` then reminds you to run it
+each time you log in over SSH.
 
 **Part A** looks for signs of a break-in: logins and failed attempts, new
 accounts and sudo rights, SSH keys, cron/systemd/PAM persistence, odd
