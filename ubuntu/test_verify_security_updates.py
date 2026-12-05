@@ -66,6 +66,24 @@ class SecurityUpdatesTest(unittest.TestCase):
                     verify.main()
                 self.assertEqual(self.run_command.call_args.args[0][-1], "update")
 
+    def test_vps_policy_detects_overridden_settings_and_missing_repository_entries(self):
+        cleanup = "Unattended-Upgrade::Remove-Unused-Dependencies"
+        origins = "Unattended-Upgrade::Origins-Pattern"
+        policy = self.apt.Configuration.return_value
+        policy.keys.return_value = [cleanup, origins, origins + "::"]
+        policy.find.side_effect = lambda k: "true" if k == cleanup else ""
+        policy.value_list.return_value = ["site=example"]
+        self.apt.config.find.return_value = "true"
+        self.apt.config.value_list.return_value = ["site=example", "site=operator"]
+        verify.verify_vps_policy(self.apt, "managed.conf")
+        self.apt.config.find.return_value = "false"
+        with self.assertRaisesRegex(SystemExit, "Remove-Unused-Dependencies"):
+            verify.verify_vps_policy(self.apt, "managed.conf")
+        self.apt.config.find.return_value = "true"
+        self.apt.config.value_list.return_value = ["site=operator"]
+        with self.assertRaisesRegex(SystemExit, "Missing entries"):
+            verify.verify_vps_policy(self.apt, "managed.conf")
+
     def test_a_failed_timer_index_refresh_or_simulation_fails_the_check(self):
         for position in range(8):
             with self.subTest(position=position):

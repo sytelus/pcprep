@@ -1,13 +1,17 @@
 # Securing an Ubuntu VPS
 
 A short checklist of what to lock down on a fresh internet-facing Ubuntu VPS, why, and how.
-Assumes key-only SSH, `ufw` and `fail2ban` are already in place (see `vps_harden.sh`).
+For a pcprep VPS, run `sudo bash ubuntu/vps_harden.sh`. It implements the compatible
+recommendations in sections 1–7 and verifies them. The examples below are for manual
+configuration. See the [VPS setup and documented exceptions](../docs/UBUNTU.md#choices-retained-from-the-existing-vps-setup)
+before applying an example to an existing installation.
 
 Back up before changing anything, and keep your current SSH session open until a *new*
 login works:
 
 ```bash
-sudo cp -a /etc/ssh /etc/sudoers.d /root/hardening-backup-$(date +%Y%m%d)/
+backup=$(sudo mktemp -d /root/hardening-backup-XXXXXXXX)
+sudo cp -a /etc/ssh /etc/sudoers.d "$backup/"
 ```
 
 ---

@@ -125,6 +125,7 @@ WSL, from the repository root.
 | `ubuntu/test_vps_access.py` | VPS SSH staging, confirmation and rollback, firewall migration, the SSH allowlist, the provider account, the exposure report | `cd ubuntu && python3 -m unittest test_vps_access` | <1 s |
 | `ubuntu/test_verify_security_updates.py` | The automatic security-update check | `cd ubuntu && python3 -m unittest test_verify_security_updates` | <1 s |
 | `ubuntu/test_vps_sec_check.py` | The VPS security report: log merging, login and brute-force verdicts, sudo refusals, sshd/package/update findings, lockout risk when SSH is Tailscale-only, ufw rule parsing, crash and stderr reporting, summary order and exit codes, argument checks | `cd ubuntu && python3 -m unittest test_vps_sec_check` | ~6 s |
+| `ubuntu/test_vps_host.py` | VPS service and storage guards, sysctl ownership and rollback, SSH permissions, audit rules, checksum scheduling and failures | `cd ubuntu && python3 -m unittest test_vps_host` | <1 s |
 | `ubuntu/docker/cpu-devbox/test_docker_move_data.sh` | Docker data-root migration: dry run changes nothing, paths stay contained | `bash ubuntu/docker/cpu-devbox/test_docker_move_data.sh` | <1 s |
 | `utils/test_small2zip.py` | `small2zip` never deletes a source that isn't safely archived: verification, cancellation, cross-process locks, appends, metadata, CLI guards. Needs `utils/requirements.txt` | `cd utils && python test_small2zip.py` | 1–3 s |
 | `windows/test_codex_shortcuts.ps1` | The PowerShell `ask`/`act` shortcuts | `powershell -NoProfile -File windows\test_codex_shortcuts.ps1` | ~2 s |

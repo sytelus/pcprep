@@ -1,117 +1,106 @@
 #!/usr/bin/env bash
-# Harden an Ubuntu 24.04 or 26.04 VPS serving websites via Cloudflare Tunnel.
-# Run after prepare_new_vps.sh, from your admin account: sudo bash ubuntu/vps_harden.sh
-# (from another account, name the admin: sudo env SSH_ALLOWED_USER=<admin> bash ...).
-# The admin must already log in with an SSH key; the script checks this first.
-#
-# - Allows key login for the admin. Without an existing SSH allowlist, it also keeps
-#   every account that has its own "Match User" block in sshd_config (add_user.sh
-#   writes one per account); an existing allowlist is kept as it is.
-# - After the new login is confirmed, disables (never deletes) the provider's default
-#   account, such as ubuntu, and other cloud-init sudo accounts.
-# - Disables root, password and keyboard-interactive SSH login, X11 and agent forwarding;
-#   allows 3 key attempts and 30 s to log in, drops dead sessions after 15 min,
-#   and logs which key each login used.
-# - Keeps the current SSH port and startup mode; set SSH_PORT to request a port move.
-# - Restores previous SSH and firewall settings unless a new login confirms access in ten minutes.
-# - Enables an incoming-deny, outgoing-allow firewall, keeping SSH source restrictions.
-# - Opens no website ports and leaves operator-created firewall rules in place.
-# - Bans repeated SSH failures for one hour by default; week-long all-port bans are opt-in.
-# - Enables and tests daily security updates, plus updates from the cloudflared, Caddy
-#   and GitHub CLI repositories when configured. Reboots when required at 03:30.
-# - Reports network listeners, published containers, agent privileges and pending reboots.
-# - Saves private logs and copies of settings changed by this script.
-#
-# Optional: AUTO_REBOOT=0, AUTO_REBOOT_TIME=03:30 (server time), RECIDIVE=1,
-# AGENT_USERS="sy_agent sy_dev",
-# TUNNEL_HOSTNAME=www.example.com. See docs/UBUNTU.md for the external origin check.
+# Harden a prepared Ubuntu 24.04/26.04 VPS. Keep your existing SSH session open.
+# Run as your admin: sudo bash ubuntu/vps_harden.sh
+# Account selection, options, recovery and guide conflicts are in docs/UBUNTU.md.
 set -Eeuo pipefail
-export LC_ALL=C
+export LC_ALL=C PYTHONUNBUFFERED=1
 umask 077
+
+phase=Preflight
+completed=()
+findings=()
+log_pid=
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $EUID == 0 ]] || die "Run with sudo."
+begin() { phase=$1; printf '\n==> %s\n' "$phase"; }
+done_phase() { completed+=("$phase"); printf 'OK: %s\n' "$phase"; }
+finish() {
+    local rc=$?
+    trap - EXIT ERR
+    set +e
+    if (( rc != 0 )) && [[ $phase != Finished ]]; then
+        printf '\nFAILED: %s (exit %s). Fix the reported error and rerun.\n' "$phase" "$rc" >&2
+        rc=1
+    fi
+    if (( ${#completed[@]} )); then printf 'Completed phases:\n'; printf '  %s\n' "${completed[@]}"; fi
+    if (( ${#findings[@]} )); then printf 'Needs attention:\n'; printf '  %s\n' "${findings[@]}"; fi
+    if [[ -n $log_pid ]]; then
+        printf 'Backup: %s\nLog: %s\n' "$backup" "$log"
+        exec 1>&3 2>&4 3>&- 4>&-
+        if ! wait "$log_pid"; then
+            printf 'ERROR: Could not finish writing %s. Check disk space and permissions.\n' "$log" >&2
+            rc=1
+        fi
+    fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'printf "ERROR: %s failed at line %s (exit %s).\n" "$phase" "$LINENO" "$?" >&2' ERR
+
+printf '%s\n' 'Plan for this VPS:' \
+    '  1. Verify the admin SSH key, supported OS and tools. Back up SSH and sudoers.' \
+    '  2. Configure security updates and cleanup. Verify APT and the Fail2ban jails.' \
+    '  3. Install audit and checksum tools. Review unused VM services and apply kernel settings.' \
+    '  4. Check SSH file permissions, activate audit watches and verify package checksums.' \
+    '  5. Report exposure and failed services. Stage SSH/firewall changes with timed rollback.'
+(( EUID == 0 )) || die "Run with sudo from the administrator account."
+# shellcheck source=/dev/null
 . /etc/os-release
 [[ $ID == ubuntu && ($VERSION_ID == 24.04 || $VERSION_ID == 26.04) ]] || die "Expected Ubuntu 24.04 or 26.04."
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 admin=${SSH_ALLOWED_USER:-${SUDO_USER:-}}
-[[ $admin =~ ^[a-z_][a-z0-9_-]*$ ]] && [[ $(id -u -- "$admin") != 0 ]] && id -- "$admin" >/dev/null ||
+if [[ ! $admin =~ ^[a-z_][a-z0-9_-]*$ ]] || ! id -- "$admin" >/dev/null; then
     die "Set SSH_ALLOWED_USER to an existing non-root admin."
-for cmd in sshd ufw nft fail2ban-client unattended-upgrade systemd-run ss sudo flock; do
-    command -v "$cmd" >/dev/null || die "Missing $cmd; install the VPS prerequisites."
-done
-/usr/bin/python3 -c 'from systemd import journal' || die "Install python3-systemd."
-
-# Hardening turns off SSH passwords, so the admin needs a key on this server
-# first. Check the files sshd actually reads (AuthorizedKeysFile).
-[[ -d /run/sshd ]] || install -d -m 0755 /run/sshd
-admin_home=$(getent passwd -- "$admin" | cut -d: -f6)
-admin_has_key=0
-for key_file in $(sshd -T -C "user=$admin,host=localhost,addr=127.0.0.1" |
-                  awk '$1 == "authorizedkeysfile" { $1 = ""; print }'); do
-    [[ $key_file == none ]] && continue
-    key_file=${key_file//\%h/$admin_home}
-    key_file=${key_file//\%u/$admin}
-    [[ $key_file == /* ]] || key_file="$admin_home/$key_file"
-    if [[ -f $key_file ]] && grep -Eq '(^|[[:space:]])(ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+AAAA' "$key_file"; then
-        admin_has_key=1
-    fi
-done
-(( admin_has_key )) || die "$admin has no SSH key on this server, and hardening turns off SSH passwords.
-Add your public key first, from your own computer:
-  Windows PowerShell: type \$env:USERPROFILE\\.ssh\\id_ed25519.pub | ssh $admin@<server> \"umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys\"
-  Linux, macOS or Git Bash: ssh-copy-id $admin@<server>
-(No key yet? Run ssh-keygen -t ed25519 first.) Then log in with the key and run this script again."
-
+fi
 auto_reboot=${AUTO_REBOOT:-1}
+reboot_time=${AUTO_REBOOT_TIME:-03:30}
 recidive=${RECIDIVE:-0}
 [[ $auto_reboot =~ ^[01]$ && $recidive =~ ^[01]$ ]] || die "AUTO_REBOOT and RECIDIVE accept 0 or 1."
-reboot_time=${AUTO_REBOOT_TIME:-03:30}
 [[ $reboot_time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "Use HH:MM for AUTO_REBOOT_TIME."
-# Serialize the setup phase; the confirmation and rollback helper also locks shared SSH edits.
+reboot_policy=false
+recidive_policy=false
+if [[ $auto_reboot == 1 ]]; then reboot_policy=true; fi
+if [[ $recidive == 1 ]]; then recidive_policy=true; fi
+for cmd in sshd ssh-keygen ufw nft fail2ban-client unattended-upgrade systemctl systemd-run ss sudo \
+           flock tee apt-get dpkg-query runuser systemd-detect-virt lsblk run-parts; do
+    command -v "$cmd" >/dev/null || die "Missing $cmd. Run prepare_new_vps.sh and retry."
+done
+/usr/bin/python3 -c 'from systemd import journal' || die "Install python3-systemd."
 exec 8>/run/pcprep-vps-setup.lock
 flock -n 8 || die "Another VPS setup is running."
 [[ ! -e /run/pcprep-vps-pending ]] || die "Confirm the pending SSH change or wait for rollback."
 backup=$(mktemp -d "/root/vps_setup_backup_$(date +%Y%m%d_%H%M%S)_XXXXXX")
 log="/var/log/${backup##*/}.log"
-# Output goes through tee, so tell the audit report whether the terminal shows color.
+: > "$log"
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then export PCPREP_COLOR=1; fi
-exec > >(tee -a "$log" 8>&-) 2>&1
-printf 'Backups: %s\nLog: %s\n' "$backup" "$log"
+exec 3>&1 4>&2
+exec > >(exec tee -a "$log" 3>&- 4>&- 8>&-) 2>&1
+log_pid=$!
+printf 'Backup: %s\nLog: %s\n' "$backup" "$log"
+host_phase() { /usr/bin/python3 -B "$script_dir/vps_host.py" "$1" "$backup" "${@:2}"; }
+access() { /usr/bin/python3 -B "$script_dir/vps_access.py" "$@"; }
+
+begin "Verify SSH and back up SSH and sudoers"
 [[ -d /run/sshd ]] || install -d -m 0755 /run/sshd
 sshd -t
 effective=$(sshd -T)
 port=$(awk '$1 == "port" {print $2}' <<<"$effective" | sort -u)
 [[ $port =~ ^[0-9]+$ ]] || die "Multiple existing SSH ports require a manual migration."
+access check-key "$admin" "$port"
+cp -a -- /etc/ssh /etc/sudoers.d "$backup/"
+done_phase
 
-# Replace only pcprep's own snippets. Save a copy for rollback and avoid
-# disturbing other files maintained by the operator. Ownership is the first
-# line, "Managed by pcprep vps_setup.sh". vps_setup.sh was this script's old
-# name; the marker stays unchanged so files from older releases still match.
-put_config() {
-    local src=$1 dest=$2
-    if [[ -e $dest ]]; then
-        [[ $(head -n 1 "$dest") == "$(head -n 1 "$src")" ]] ||
-            die "Refusing to replace an operator-owned file at $dest"
-        cp -p -- "$dest" "$backup/${dest##*/}.before"
-    fi
-    install -m 0644 "$src" "$dest.new"
-    mv -fT "$dest.new" "$dest"
-}
-undo_config() {
-    local dest=$1 previous="$backup/${1##*/}.before"
-    if [[ -f $previous ]]; then cp -p -- "$previous" "$dest"; else rm -f -- "$dest"; fi
-}
-
-# A later APT snippet also supersedes earlier pcprep versions that enabled
-# reboots in 52unattended-upgrades-local, without editing that file. Ubuntu
-# updates only its own archives automatically; the patterns add the internet-
-# facing tools' own repositories and match nothing when they are not configured.
+begin "Configure and verify daily security updates"
+printf 'Automatic reboot: %s. Window: %s server time. Remove unused kernels and dependencies.\n' "$reboot_policy" "$reboot_time"
+# Keep the original ownership marker so reruns recognize earlier pcprep releases.
 apt_file=/etc/apt/apt.conf.d/92pcprep-updates
 cat >"$backup/updates" <<EOF
 // Managed by pcprep vps_setup.sh
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
-Unattended-Upgrade::Automatic-Reboot "$([[ $auto_reboot == 1 ]] && echo true || echo false)";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "$reboot_policy";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
 Unattended-Upgrade::Automatic-Reboot-Time "$reboot_time";
 Unattended-Upgrade::Origins-Pattern {
     "site=pkg.cloudflare.com,origin=cloudflared";
@@ -119,17 +108,18 @@ Unattended-Upgrade::Origins-Pattern {
     "site=cli.github.com,origin=gh";
 };
 EOF
-put_config "$backup/updates" "$apt_file"
-systemctl enable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer
-if ! /usr/bin/python3 "$script_dir/verify_security_updates.py"; then
-    undo_config "$apt_file"
-    die "Security-update verification failed; the previous APT settings were restored."
+host_phase install-config "$backup/updates" "$apt_file"
+if ! systemctl enable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer ||
+   ! /usr/bin/python3 -B "$script_dir/verify_security_updates.py" --vps-policy "$apt_file"; then
+    host_phase restore-config "$apt_file"
+    die "Security-update configuration or verification failed. Previous APT settings restored."
 fi
 if [[ -f /run/reboot-required ]]; then printf 'A system reboot is pending.\n'; fi
+done_phase
 
-# Scope the SSH thresholds to this jail, so unrelated applications retain
-# their own limits. The explicit recidive choice supersedes old jail.local settings.
+begin "Configure and verify Fail2ban"
 jail=/etc/fail2ban/jail.d/90-pcprep.local
+# Scope the thresholds to the SSH jail. The recidive choice also supersedes an old jail.local.
 cat >"$backup/jails" <<EOF
 # Managed by pcprep vps_setup.sh
 [sshd]
@@ -143,7 +133,7 @@ findtime = ${FAIL2BAN_FINDTIME:-600}
 bantime = ${FAIL2BAN_BANTIME:-3600}
 
 [recidive]
-enabled = $([[ $recidive == 1 ]] && echo true || echo false)
+enabled = $recidive_policy
 EOF
 if [[ $recidive == 1 ]]; then
     cat >>"$backup/jails" <<EOF
@@ -157,26 +147,98 @@ bantime = ${FAIL2BAN_RECIDIVE_BANTIME:-604800}
 EOF
     [[ -e /var/log/fail2ban.log ]] || install -m 0640 /dev/null /var/log/fail2ban.log
 fi
-put_config "$backup/jails" "$jail"
+host_phase install-config "$backup/jails" "$jail"
 start_jails() {
     fail2ban-client -t && systemctl enable --now fail2ban || return 1
-    # systemd can return before Fail2ban creates its control socket.
+    # systemd can finish before the control socket is ready.
     for _ in {1..20}; do
         if fail2ban-client ping >/dev/null 2>&1; then
-            fail2ban-client reload
-            return
+            fail2ban-client reload && fail2ban-client status sshd || return 1
+            if [[ $recidive == 1 ]]; then fail2ban-client status recidive || return 1; fi
+            return 0
         fi
         sleep 0.25
     done
+    fail2ban-client ping >&2
     return 1
 }
 if ! start_jails; then
-    undo_config "$jail"
-    systemctl restart fail2ban
-    die "Fail2ban configuration failed; previous settings restored."
+    host_phase restore-config "$jail"
+    systemctl restart fail2ban || die "Previous jail file restored, but Fail2ban failed to restart."
+    die "Fail2ban failed validation. Previous settings restored."
 fi
-fail2ban-client status sshd
-if [[ $recidive == 1 ]]; then fail2ban-client status recidive; fi
+done_phase
 
-/usr/bin/python3 "$script_dir/vps_audit.py" report
-/usr/bin/python3 "$script_dir/vps_access.py" stage "$backup" "$admin"
+begin "Install audit and integrity prerequisites"
+installed() {
+    local state rc
+    if state=$(dpkg-query -W -f='${Status}' "$1"); then
+        [[ $state == 'install ok installed' ]]
+    else
+        rc=$?
+        [[ $rc == 1 ]] || die "dpkg-query failed for $1 (exit $rc)."
+        return 1
+    fi
+}
+packages=(auditd audispd-plugins debsums)
+if ! installed systemd-cron; then packages+=(cron); fi
+missing=()
+for pkg in "${packages[@]}"; do
+    if installed "$pkg"; then printf 'Already installed: %s\n' "$pkg"; else missing+=("$pkg"); fi
+done
+if (( ${#missing[@]} )); then
+    printf 'Installing: %s\n' "${missing[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get --no-remove --no-install-recommends -y install "${missing[@]}"
+    for pkg in "${missing[@]}"; do installed "$pkg" || die "Package $pkg did not finish installing."; done
+fi
+done_phase
+
+begin "Disable unused VM services"
+host_phase services
+done_phase
+begin "Apply and verify kernel settings"
+host_phase sysctl
+done_phase
+begin "Check SSH directory and key permissions"
+host_phase ssh-permissions "$admin"
+done_phase
+begin "Install and verify persistent and live audit rules"
+host_phase audit "$admin" "$port"
+done_phase
+begin "Schedule and run package checksum verification"
+host_phase integrity
+done_phase
+
+begin "Report network exposure and failed systemd units"
+if /usr/bin/python3 -B "$script_dir/vps_audit.py" report; then
+    :
+else
+    rc=$?
+    [[ $rc == 2 ]] || die "Exposure report could not finish (exit $rc)."
+    findings+=("Resolve the critical exposure findings printed above.")
+fi
+failed_units=$(systemctl --failed --no-legend --plain --no-pager)
+if [[ -n $failed_units ]]; then
+    printf 'WARNING: systemd reports failed units:\n%s\n' "$failed_units"
+    findings+=("Inspect the failed systemd units printed above.")
+else
+    printf 'No failed systemd units.\n'
+fi
+done_phase
+
+# Run last: package checks must not consume the ten-minute confirmation window.
+begin "Verify or stage SSH access and firewall policy"
+access stage "$backup" "$admin"
+if ! host_phase verify-sysctl; then
+    if [[ -e /run/pcprep-vps-pending ]]; then access rollback "$backup"; fi
+    die "Kernel settings changed during firewall activation. Review the reported control."
+fi
+done_phase
+phase=Finished
+if [[ -e /run/pcprep-vps-pending ]]; then
+    printf 'PENDING: keep this session open. Confirm from a new SSH login using the command above.\n'
+else
+    printf 'SSH and firewall verified. No access change is pending.\n'
+fi
+if (( ${#findings[@]} )); then exit 2; fi
+printf 'VPS hardening phases finished.\n'

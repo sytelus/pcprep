@@ -107,10 +107,10 @@ agents:
    every installed package, since the provider's image is often weeks behind.
    Reboot afterwards if it says so.
 3. **Run `sudo bash ubuntu/vps_harden.sh`** from your admin account. Keep that
-   terminal open. From a second terminal, log in with your key and run the
-   confirmation command it prints, within 10 minutes. Otherwise a timer restores
-   the previous settings, even if your first session drops. Do this before you
-   reboot.
+   terminal open. If the script stages an access change, log in from a second
+   terminal with your key and run the printed confirmation command within 10
+   minutes. The timer restores the previous SSH and firewall configuration if
+   confirmation expires. An identical rerun verifies access without starting a timer.
 
 ### Your SSH key comes first
 
@@ -129,8 +129,8 @@ type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh shitals@<server> "umask 077; mkd
 On Linux, macOS or Git Bash, `ssh-copy-id shitals@<server>` does the same.
 
 Without a key, `prepare_new_vps.sh` sets up everything else, skips the `sy_*`
-accounts and tells you how to add them later. `vps_harden.sh` stops before
-changing anything.
+accounts and tells you how to add them later. `vps_harden.sh` verifies a
+public key for the selected admin before applying host policy.
 
 ### The `sy_*` accounts
 
@@ -145,12 +145,15 @@ with the same switches.
 
 ### What hardening does
 
-The [script](../ubuntu/vps_harden.sh) also lists these changes at its top.
+The [script](../ubuntu/vps_harden.sh) prints its plan, reports each phase and
+lists completed phases, findings, the private log and backups at exit.
 
-- **SSH:** keys only. No root login and no X11 or agent forwarding. Port
-  forwarding stays on, for VS Code Remote and `ssh -L`. Each connection gets 3
-  key attempts and 30 seconds to log in, idle sessions close after 15 minutes,
-  and the log records which key each login used. The port doesn't change.
+- **SSH** uses a key-only global policy and verifies the admin's effective
+  settings. It disables root and empty-password logins, X11 and agent forwarding,
+  SSH tunnel devices and public binds for reverse forwards. `MaxStartups 10:30:60`
+  limits unauthenticated connections. Each connection gets three key attempts and
+  30 seconds to log in. An unresponsive client is disconnected after about 15
+  minutes. SSH logs the key fingerprint and keeps the current port by default.
 - **Who keeps SSH access:** your admin account, plus every account with its own
   `Match User` block in the SSH config. `add_user.sh` writes one for each
   account it creates, so the `sy_*` accounts keep access. Give any other account
@@ -166,14 +169,66 @@ The [script](../ubuntu/vps_harden.sh) also lists these changes at its top.
   yourself stay in place.
 - **Fail2ban** bans an address for an hour after 5 failed SSH logins within 10
   minutes.
-- **Updates:** Ubuntu's security updates install daily, and a required reboot
-  happens at 03:30 server time. The cloudflared, Caddy and GitHub CLI
-  repositories update automatically too, once you've added them.
-- **Exposure report:** at the end, any public TCP port other than SSH, and any
+- **Updates** install daily. Unattended upgrades remove unused kernels and
+  dependencies. By default a required reboot happens at 03:30 server time, even
+  with users logged in. Cloudflared, Caddy and GitHub CLI also update once their
+  repositories are configured. The script checks effective APT settings and
+  simulates an upgrade after refreshing the package indexes.
+- **VM services** are stopped and masked on recognized virtual machines.
+  Candidates are ModemManager, udisks2, fwupd and its refresh units, and
+  multipathd with its activation socket. The script checks the visible disks
+  and multipath maps first. It retains multipath on ambiguous or multipath
+  storage. Use `VPS_KEEP_UNITS` for services the VM uses.
+- **Kernel settings** restrict kernel pointers, kernel logs, privileged core dumps
+  and unsafe file creation in sticky directories. An active Apport crash handler
+  retains its privileged core-dump policy. Network settings enable SYN
+  cookies and restrict source routing and broadcast pings. The script enables
+  martian-packet logging where UFW permits it.
+  Redirect controls cover current and future interfaces on ordinary hosts. A
+  forwarding or Docker host keeps its redirect policy. The script persists its
+  settings in `/etc/sysctl.d/99-zz-pcprep-vps.conf` and checks live values
+  again after UFW activation. [Linux kernel IP settings](https://docs.kernel.org/networking/ip-sysctl.html)
+- **SSH file modes** are checked as each account owner, including the admin and
+  existing login accounts with a `.ssh` directory. The directory gets 700,
+  config, authorized keys and private keys get 600, and public keys get 644.
+- **Audit and integrity** use `auditd`, `audispd-plugins`, and `debsums`.
+  File watches cover identity, sudo, SSH configuration and keys, cron, systemd,
+  PAM, and the dynamic-loader preload file when present. Audit also records
+  module load/unload syscalls. The script verifies persistent and live rules.
+  If audit is immutable and missing rules, it reports the pending reboot and exits
+  with an error. Reboot in your maintenance window and rerun. Package checksums
+  run immediately and then via the packaged weekly job (daily if already set).
+  Inspect changes with `sudo ausearch -k sudoers -i` and scheduled checksum
+  findings with `journalctl -t debsums`.
+- **Exposure report:** any public TCP port other than SSH, and any
   Docker port published past the firewall, is shown as `CRITICAL` in red. Public
   UDP ports appear as yellow warnings. Set `NO_COLOR=1` for plain text.
-- **Backups:** every file the script changes is copied to
-  `/root/vps_setup_backup_*` first, and a private log goes to `/var/log/`.
+- **Recovery** starts with private copies of `/etc/ssh` and `/etc/sudoers.d`
+  under `/root/vps_setup_backup_*`. This directory also contains previous
+  managed config files and inspected systemd unit states. The access timer
+  covers SSH/firewall changes. Earlier host phases persist if a later phase
+  fails. Fix the reported error and rerun. Exit 1 indicates an incomplete
+  operation. Exit 2 reports critical exposure or failed systemd units after
+  the host phases finish. Follow any pending SSH confirmation instructions
+  even when exit 2 is reported.
+
+#### Choices retained from the existing VPS setup
+
+The [hardening checklist](../ubuntu/vps_secure.md) includes manual alternatives.
+Sections 1–7 are applied with the following exceptions.
+
+| Guide recommendation | Existing behavior retained and reason |
+|---|---|
+| Replace SSH drop-ins, delete cloud-init and per-user config, standardize key paths and usernames | The existing pcprep policy and allowlist are reused. Provider files, `Match User` overrides, actual `AuthorizedKeysFile` paths and source-restricted grants remain available to the accounts created by `add_user.sh`. A conflicting effective admin setting fails validation. |
+| Disable or narrow TCP and Unix-socket forwarding | Existing forwarding policy supports VS Code Remote-SSH and `ssh -L`, including socket-based Remote-SSH setups. |
+| Use a separate APT policy and a fixed 10:00 reboot | The existing `92pcprep-updates` policy owns the configurable reboot window and opt-out. |
+| Disable `atd` | The base setup explicitly installs `at` for scheduled jobs. |
+| Force martian-packet logging | Ubuntu's stock UFW sysctl file sets `all/log_martians` and `default/log_martians` to 0 on firewall reload. The script reports that conflict and retains UFW's choice. It also reuses matching UFW settings, including broadcast-ping protection. |
+| Force `fs.suid_dumpable=0` with Apport active | Apport sets this control when its crash handler starts. The hardener preserves that setting on Apport hosts and applies 0 elsewhere. |
+
+The separate read-only security report compares the host to the checklist and
+can flag these retained settings. The hardening log records which exceptions
+applied on this host.
 
 If login fails with "Too many authentication failures", your SSH agent is
 offering too many keys. Name the right key for this server in `~/.ssh/config`
@@ -186,6 +241,7 @@ with `IdentityFile` and `IdentitiesOnly yes`.
 | `AUTO_REBOOT=0` | Never reboots automatically. |
 | `AUTO_REBOOT_TIME=04:00` | Reboots at this server time instead of 03:30. |
 | `RECIDIVE=1` | Bans repeat offenders from every port for a week. |
+| `VPS_KEEP_UNITS="udisks2.service fwupd.service"` | Keeps the named VM services, including any associated refresh units or activation socket. |
 | `AGENT_USERS="sy_agent sy_dev"` | Reports these accounts' sudo rights and Docker access. |
 | `TUNNEL_HOSTNAME=www.example.com` | Checks the site over HTTPS through Cloudflare. |
 

@@ -44,10 +44,7 @@ def public_bind(address):
 
 
 def ssh_ports():
-    try:
-        config = subprocess.run(["sshd", "-T"], capture_output=True, text=True, check=True).stdout
-    except (OSError, subprocess.CalledProcessError):
-        return set()
+    config = subprocess.check_output(["sshd", "-T"], text=True)
     return {line.split()[1] for line in config.splitlines() if line.startswith("port ")}
 
 
@@ -87,8 +84,7 @@ def report():
             warning(f"public UDP listener; check that it is expected:\n  {row}")
     if shutil.which("docker"):
         warning("Docker is installed. Its published ports bypass UFW.")
-        listing = subprocess.run(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
-                                 capture_output=True, text=True, check=False).stdout
+        listing = subprocess.check_output(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"], text=True)
         for line in listing.splitlines():
             name, _, ports = line.partition("\t")
             exposed = published_ports(ports)
@@ -104,6 +100,9 @@ def report():
             warning(f"{user} can control the host through Docker.")
         # A restricted NOPASSWD rule can grant selected commands only.
         listing = subprocess.run(["sudo", "-l", "-U", user], capture_output=True, text=True)
+        if listing.returncode and "is not allowed to run sudo" not in listing.stdout + listing.stderr:
+            raise ValueError(f"Cannot inspect sudo rights for {user} (exit {listing.returncode}): "
+                             f"{listing.stderr.strip() or listing.stdout.strip()}")
         if "NOPASSWD:" in listing.stdout:
             print(f"Note: {user} has a passwordless sudo rule; review sudo -l -U {user}.")
     host = os.environ.get("TUNNEL_HOSTNAME")
@@ -117,6 +116,7 @@ def report():
         critical(f"{problems} critical exposure issue(s) above need attention.")
     else:
         print("No critical exposure issues found.")
+    return problems
 
 
 def validate_hostname(host):
@@ -170,7 +170,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         if args.action == "report":
-            report()
+            sys.exit(2 if report() else 0)
         else:
             external(args.hostname, args.origin, args.port)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:

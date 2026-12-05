@@ -32,6 +32,8 @@ MATCH_USER = re.compile(r"(?im)^[ \t]*Match[ \t]+User[ \t]+([a-z_][a-z0-9_-]*)[ 
 # On top of key-only login, the policy:
 # - blocks agent forwarding, so root on this server (or an agent with sudo)
 #   can't use the SSH keys on your computer;
+# - disables tunnel devices and public reverse binds, while retaining the
+#   operator's TCP and Unix-socket forwarding policy for Remote-SSH;
 # - allows 3 key attempts per connection and 30 seconds to log in;
 # - closes sessions whose client stops answering for 15 minutes;
 # - logs the fingerprint of the key used for each login (LogLevel VERBOSE),
@@ -40,11 +42,15 @@ POLICY = """# Managed by pcprep vps_setup.sh
 PermitRootLogin no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
+PermitEmptyPasswords no
 PubkeyAuthentication yes
 AuthenticationMethods publickey
 X11Forwarding no
 AllowAgentForwarding no
+PermitTunnel no
+GatewayPorts no
 MaxAuthTries 3
+MaxStartups 10:30:60
 LoginGraceTime 30
 ClientAliveInterval 300
 ClientAliveCountMax 3
@@ -58,7 +64,10 @@ def run(*args, capture=False):
 
 
 def active(unit):
-    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+    result = subprocess.run(["systemctl", "is-active", "--quiet", unit])
+    if result.returncode not in (0, 3, 4):  # inactive or unknown unit
+        result.check_returncode()
+    return result.returncode == 0
 
 
 def read(path):
@@ -93,8 +102,10 @@ def values(config, key):
 def admin_covered(entries, admin):
     # Retain user@host restrictions and glob patterns verbatim in their file.
     # Never turn a restricted grant into an unrestricted one.
-    return any(fnmatch.fnmatchcase(admin, entry.partition("@")[0].lstrip("!"))
-               for entry in entries)
+    patterns = [entry.partition("@")[0] for entry in entries]
+    if any(p.startswith("!") and fnmatch.fnmatchcase(admin, p[1:]) for p in patterns):
+        raise ValueError(f"A negated AllowUsers entry restricts {admin}. Review the existing allowlist.")
+    return any(fnmatch.fnmatchcase(admin, p) for p in patterns)
 
 
 def match_users(texts):
@@ -124,6 +135,42 @@ def approved_users(admin):
         if entry and entry.pw_uid != 0 and name not in users:
             users.append(name)
     return users
+
+
+def connection_config(user, port):
+    fields = os.environ.get("SSH_CONNECTION", "").split()
+    client, local = (fields[0], fields[2]) if len(fields) == 4 else ("127.0.0.1", "127.0.0.1")
+    return run("sshd", "-T", "-C", f"user={user},host={client},addr={client},laddr={local},lport={port}",
+               capture=True)
+
+
+def authorized_key_paths(account, config):
+    tokens = {"%h": account.pw_dir, "%u": account.pw_name, "%U": str(account.pw_uid), "%%": "%"}
+    for name in values(config, "authorizedkeysfile"):
+        if name != "none":
+            yield Path(account.pw_dir) / re.sub(r"%[huU%]", lambda m: tokens[m[0]], name)
+
+
+def check_admin_key(admin, port):
+    account = pwd.getpwnam(admin)
+    if account.pw_uid == 0:
+        raise ValueError("SSH_ALLOWED_USER must name a non-root administrator.")
+    paths = authorized_key_paths(account, connection_config(admin, port))
+    for path in paths:
+        if path.is_file():
+            with path.open("rb") as keys:
+                for line in keys:
+                    if line.lstrip().startswith(b"#") or not re.search(rb"(?:^|\s)(?:ssh-|ecdsa-|sk-)\S+\s+", line):
+                        continue
+                    # Parsing individual public lines also rejects a private key
+                    # accidentally named as an AuthorizedKeysFile.
+                    result = subprocess.run(["ssh-keygen", "-lf", "-"], input=line, stdout=subprocess.DEVNULL)
+                    if result.returncode == 0:
+                        print(f"Verified a public key for {admin} in {path}.")
+                        return
+            print(f"No usable public key in {path}.", file=sys.stderr)
+    raise ValueError(f"No verified SSH key for {admin}. Add your public key to this account's "
+                     f"AuthorizedKeysFile (normally ssh-copy-id {admin}@<server>), test a new login and rerun.")
 
 
 def provider_users(keep):
@@ -295,20 +342,25 @@ def validate(ports, user, target, others=()):
     allowed = values(config, "allowusers")
     if ssh_ports(config) != set(ports) or not all(admin_covered(allowed, u) for u in (user, *others)):
         raise ValueError("SSH includes conflict with the intended ports or approved users.")
-    connection = os.environ.get("SSH_CONNECTION", "").split()
-    client, local = (connection[0], connection[2]) if len(connection) == 4 else ("127.0.0.1", "127.0.0.1")
-    opts = run("sshd", "-T", "-C", f"user={user},host={client},addr={client},laddr={local},lport={target}", capture=True)
-    for key, value in (("passwordauthentication", "no"), ("kbdinteractiveauthentication", "no"),
-                       ("pubkeyauthentication", "yes"), ("authenticationmethods", "publickey"),
-                       ("x11forwarding", "no"), ("permitrootlogin", "no"),
-                       ("allowagentforwarding", "no"), ("maxauthtries", "3")):
-        if values(opts, key) != [value]:
-            raise ValueError(f"SSH configuration overrides {key} for {user}")
+    opts = connection_config(user, target)
+    settings = dict(line.lower().split() for line in POLICY.splitlines()[1:])
+    for context, effective in (("global policy", config.lower()), (user, opts.lower())):
+        for key, value in settings.items():
+            if values(effective, key) != [value]:
+                raise ValueError(f"SSH configuration overrides {key} for {context} (expected {value}).")
+    if values(connection_config("root", target), "permitrootlogin") != ["no"]:
+        raise ValueError("A Match block overrides PermitRootLogin for root.")
+    for name in approved_users(user)[1:]:
+        effective = connection_config(name, target).lower()
+        differences = [f"{key}={' '.join(values(effective, key))}" for key, value in settings.items()
+                       if values(effective, key) != [value]]
+        if differences:
+            print(f"PRESERVED SSH exceptions for {name}: {', '.join(differences)}")
 
 
 def finish(state):
+    run("systemctl", "stop", state["unit"] + ".timer")
     PENDING.unlink()
-    subprocess.run(["systemctl", "stop", state["unit"] + ".timer"], check=False)
 
 
 def restore(folder, state):
@@ -327,6 +379,7 @@ def restore(folder, state):
     if state["migrate"]:
         run("fail2ban-client", "reload", "--restart", "sshd")
     finish(state)
+    print("Previous SSH and firewall settings restored.")
 
 
 def fresh_ssh_session(ready_ticks):
@@ -417,6 +470,11 @@ def stage(folder, admin):
         print("SSH access and firewall already configured.")
         disable_provider_users(providers)
         return
+    print(f"Staging SSH on TCP {new}" + (f" alongside the current port {old}." if migrate else "."))
+    for path in changes:
+        print(f"  Update {path}")
+    if firewall:
+        print("  Verify incoming-deny/outgoing-allow UFW defaults and preserve SSH source restrictions.")
     state = dict(old=old, new=new, final=final, migrate=migrate, enabled=enabled,
                  socket=active("ssh.socket"), admin=admin, firewall=firewall, cleanup=cleanup,
                  original=os.environ.get("SSH_CONNECTION", ""), backups={}, providers=providers,
@@ -424,6 +482,8 @@ def stage(folder, admin):
     if migrate:
         state["jail_final"] = current_jail.replace(port_line, f"port = {new}\n", 1)
     for index, path in enumerate([*changes, *(UFW if firewall else [])]):
+        if path.is_symlink():
+            raise ValueError(f"Refusing to replace symlink {path}.")
         backup = f"original-{index}" if path.exists() else None
         if backup:
             shutil.copy2(path, folder / backup)
@@ -434,6 +494,7 @@ def stage(folder, admin):
     run("systemd-run", "--unit=" + state["unit"], "--on-active=10min",
         "--timer-property=AccuracySec=1s", "/usr/bin/python3", str(helper), "rollback", str(folder))
     write(PENDING, str(folder))
+    print("Ten-minute access rollback armed. Applying and checking the staged configuration.", flush=True)
     try:
         for path, data in changes.items():
             write(path, data, 0o644 if path == JAIL else 0o600)
@@ -474,6 +535,9 @@ def main():
         sys.exit("Run via sudo.")
     os.environ["LC_ALL"] = "C"
     action, directory, *extra = sys.argv[1:]
+    if action == "check-key":
+        check_admin_key(directory, extra[0])
+        return
     folder = Path(directory)
     with open("/run/pcprep-add-user.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

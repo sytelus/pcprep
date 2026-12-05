@@ -1,7 +1,9 @@
 """VPS access regressions. These tests never change the host firewall or SSH service."""
 import os
 from pathlib import Path
+import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -11,6 +13,41 @@ import vps_audit as audit
 
 
 class AccessTests(unittest.TestCase):
+    def test_policy_validates_every_directive_and_detects_admin_and_root_overrides(self):
+        expected = access.POLICY.partition("\n")[2].lower()
+        global_config = "port 22\nallowusers admin\n" + expected
+        with patch.object(access, "run", return_value=global_config), \
+             patch.object(access, "approved_users", return_value=["admin"]), \
+             patch.object(access, "connection_config") as effective:
+            effective.return_value = expected
+            access.validate(["22"], "admin", "22")
+            for key in ("permitemptypasswords", "permittunnel", "gatewayports", "maxstartups", "loglevel"):
+                effective.return_value = expected.replace(key + " ", "different ")
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    access.validate(["22"], "admin", "22")
+            effective.side_effect = [expected, "permitrootlogin yes\n"]
+            with self.assertRaisesRegex(ValueError, "root"):
+                access.validate(["22"], "admin", "22")
+        self.assertNotIn("allowtcpforwarding", expected)
+        self.assertNotIn("allowstreamlocalforwarding", expected)
+        with self.assertRaisesRegex(ValueError, "negated AllowUsers"):
+            access.admin_covered(["!admin", "*"], "admin")
+
+    def test_admin_key_preflight_honors_custom_files_and_rejects_private_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            key = home / "key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+            account = SimpleNamespace(pw_dir=tmp, pw_name="admin", pw_uid=1234)
+            path = home / "1234-admin-%"
+            path.write_text('from="127.0.0.1" ' + key.with_suffix(".pub").read_text())
+            with patch.object(access.pwd, "getpwnam", return_value=account), \
+                 patch.object(access, "connection_config", return_value="authorizedkeysfile %h/%U-%u-%%\n"):
+                access.check_admin_key("admin", "22")
+                path.write_bytes(key.read_bytes())
+                with self.assertRaisesRegex(ValueError, "No verified SSH key"):
+                    access.check_admin_key("admin", "22")
+
     def test_migration_retains_sources_actions_and_operator_rules(self):
         text = """ufw limit from 192.0.2.0/24 to any port 22 proto tcp
 ufw allow from 2001:db8::/64 to any port 22 proto tcp
