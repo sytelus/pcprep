@@ -3,7 +3,8 @@
 # regular user. This skips CUDA, PyTorch, Azure tools and workstation-only
 # packages, adds the sy_agent, sy_dev and sy_deploy accounts, sizes swap and the
 # persistent journal, starts Tailscale at boot by default, and upgrades packages.
-# An online run finishes with hardening, a security report, and interactive GitHub setup.
+# An online run then joins your tailnet (TAILSCALE_JOIN=0 skips it) and finishes
+# with hardening, a security report, and interactive GitHub setup.
 set -euo pipefail
 if [[ $(id -u) == 0 ]]; then
     echo "Run prepare_new_vps.sh as your regular user, without sudo." >&2
@@ -64,6 +65,23 @@ sudo apt-get --error-on=any update
 sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y \
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
+# Join the tailnet before hardening, so its access check can see the private SSH
+# route. A failed join is not fatal: hardening then keeps direct SSH.
+join_status=skipped
+if [[ ${TAILSCALE_JOIN:-1} == 0 || $START_TAILSCALE_AT_BOOT == 0 ]]; then
+    echo "Skipping the Tailscale join (TAILSCALE_JOIN=${TAILSCALE_JOIN:-1}, START_TAILSCALE_AT_BOOT=$START_TAILSCALE_AT_BOOT)."
+else
+    echo "Joining this VPS to your tailnet. Press Enter for the default name, then approve the login URL."
+    join_status=0
+    bash -- "$script_dir/vps_tailscale_join.sh" || join_status=$?
+    case $join_status in
+        0) ;;
+        2) echo "Tailscale is connected. Finish the admin steps printed above." >&2 ;;
+        *) printf 'Tailscale join failed (exit %d). Hardening continues with direct SSH. To retry later:\n  bash %q\n' \
+               "$join_status" "$script_dir/vps_tailscale_join.sh" >&2 ;;
+    esac
+fi
+
 echo "Running VPS hardening with sudo. Keep this session open."
 echo "If SSH changes are staged, use the printed command in a second SSH login within 10 minutes."
 # Forward the hardener's supported options through sudo. Sudo sets SUDO_USER to the invoking admin.
@@ -107,6 +125,18 @@ if [[ -e /run/pcprep-vps-pending ]]; then
 fi
 if [[ -f /run/reboot-required ]]; then
     echo "After confirming any staged SSH changes, reboot to finish the upgrade: sudo reboot"
+fi
+# Closing public SSH is left to you because it needs a working tailnet login first.
+if [[ $join_status == 0 || $join_status == 2 ]] &&
+    sudo ufw status 2>/dev/null | grep -qE '^(22|22/tcp|OpenSSH)( \(v6\))?[[:space:]]+(ALLOW|LIMIT) IN[[:space:]]+Anywhere'; then
+    cat <<EOF
+Next: make SSH reachable only over Tailscale. From a tailnet device, open a new login with
+  ssh $(id -un)@<this VPS's Tailscale name>
+and in that login run
+  sudo bash $script_dir/enable_ssh.sh --disable
+  bash $script_dir/vps_sec_check.sh --only access
+Keep this session open until the new login works.
+EOF
 fi
 # Retain security findings even when the final Git command succeeds.
 if (( harden_status == 2 )); then exit 2; fi

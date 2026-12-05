@@ -88,7 +88,12 @@ Match User alice
 **Why:** Unpatched packages are the most common way in after weak SSH. A new kernel or libc
 does nothing until you reboot, and old kernels just take up `/boot`.
 
-**How:**
+**How:** `prepare_new_vps.sh` does this through `vps_harden.sh`, which writes
+`/etc/apt/apt.conf.d/92pcprep-updates` (reboots at 03:30, override with
+`AUTO_REBOOT_TIME`). Tailscale, mise, cloudflared and Caddy updates come from
+`52pcprep-tailscale-updates` and `53pcprep-app-updates`. On a server set up by
+hand, the equivalent is below. Don't keep both: APT reads `92…` last, so its
+values win.
 
 ```conf
 # /etc/apt/apt.conf.d/52unattended-upgrades-local
@@ -96,7 +101,7 @@ Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-WithUsers "true";
-Unattended-Upgrade::Automatic-Reboot-Time "10:00";     # UTC; pick a quiet hour
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";     # server time; pick a quiet hour
 ```
 
 ```bash
