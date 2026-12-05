@@ -242,6 +242,7 @@ HOME="$identity_home" git config --global user.email 'existing@example.invalid'
   user_email='automated@example.invalid'
   IS_WSL=0
   NO_NET=1
+  source "$SCRIPT_DIR/bootstrap_options.sh"
   collect_bootstrap_inputs </dev/null
   [[ $user_name == 'Automated User' ]]
   [[ $user_email == 'automated@example.invalid' ]]

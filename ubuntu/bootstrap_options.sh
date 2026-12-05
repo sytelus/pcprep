@@ -13,3 +13,37 @@ bool_is_true() {
         *) return 1 ;;
     esac
 }
+
+# The VPS wrapper and workstation setup share one online/offline decision.
+net_ok() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSI --max-time 5 https://clients3.google.com/generate_204 >/dev/null && return 0
+        curl -fsSI --max-time 5 https://www.google.com >/dev/null && return 0
+        curl -fsSI --max-time 5 --resolve www.google.com:443:142.250.72.14 https://www.google.com >/dev/null 2>&1 && return 0
+    fi
+    if command -v nc >/dev/null 2>&1; then
+        nc -zw3 142.250.72.14 443 >/dev/null 2>&1 && return 0
+        nc -zw3 1.1.1.1 443 >/dev/null 2>&1 && return 0
+        nc -zw3 8.8.8.8 53 >/dev/null 2>&1 && return 0
+    fi
+    if command -v git >/dev/null 2>&1; then
+        GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/git/git.git HEAD >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+select_network_mode() {
+    local response
+    [[ -z ${NO_NET:-} ]] || return 0
+    echo "Checking Internet connection..."
+    if net_ok; then
+        export NO_NET=0
+    else
+        echo "Internet connectivity test failed."
+        if ! IFS= read -r -p "No internet detected. Continue offline? (y/N): " response || [[ ! $response =~ ^[Yy]$ ]]; then
+            echo "Aborting."
+            return 1
+        fi
+        export NO_NET=1
+    fi
+}

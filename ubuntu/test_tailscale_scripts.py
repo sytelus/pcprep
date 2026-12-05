@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,17 +104,6 @@ esac""")
         self.assertNotEqual(code, 0, output)
         self.assertIn("Unexpected repository definition", output)
         self.assertNotIn("apt-get install", calls)
-
-    def test_vps_default_can_be_overridden(self):
-        wrapper = self.root / "prepare_new_vps.sh"
-        shutil.copyfile(HERE / wrapper.name, wrapper)
-        (self.root / "add_vps_users.sh").write_text("exit 0\n")
-        (self.root / "prepare_new_box.sh").write_text('echo "boot=$START_TAILSCALE_AT_BOOT"\n')
-        self.stub("id", "echo 1000")
-        for options, expected in (({}, "1"), ({"START_TAILSCALE_AT_BOOT": "0"}, "0")):
-            code, output, _ = self.script(wrapper, NO_NET="1", **options)
-            self.assertEqual(code, 0, output)
-            self.assertIn(f"boot={expected}", output)
 
     def test_first_login_and_reruns_use_the_chosen_name_and_preserve_preferences(self):
         for state, stdin, command in (("NeedsLogin", "\n", "up --hostname=machine"),

@@ -5,12 +5,8 @@
 # Optionally supply a selected private repo for a read test before saving:
 #     ./ubuntu/vps_setup_git.sh OWNER/REPO
 #
-# On GitHub, create a fine-grained personal access token. Select the owner,
-# choose "Only select repositories", pick your repos, and give Contents
-# "Read and write". Choose an expiration. The following link prefills write access:
-# https://github.com/settings/personal-access-tokens/new?name=OVH-VPS-Git&contents=write
-#
-# This script verifies the token with GitHub, prompts for your commit identity,
+# The script first walks you through creating a token and waits for you.
+# It then verifies the token with GitHub, prompts for your commit identity,
 # and configures HTTPS credentials for the current Linux user. Public repos
 # can be cloned anonymously. GitHub enforces the token's private-repo and push
 # permissions. The token's prefix and account identity cannot prove its scope.
@@ -89,6 +85,21 @@ fi
 [[ -t 0 ]] || fail 'Run this in an interactive SSH terminal.'
 (( EUID != 0 )) || fail 'Log in as your usual Linux user and run this without sudo.'
 
+begin 'Create a fine-grained GitHub personal access token for this VPS'
+cat <<'TOKEN_GUIDE'
+1. Open https://github.com/settings/personal-access-tokens/new in your browser.
+2. Name the token for this VPS, choose an expiration, and select the Resource
+   owner (your account or the organization that owns the repositories).
+3. Under Repository access, choose "Only select repositories" and select the
+   repositories this VPS should access.
+4. Under Permissions, add the repository permission "Contents". Choose
+   "Read-only" to clone and pull, or "Read and write" if this VPS also needs to push.
+5. Select "Generate token" and copy the token for the separate paste prompt.
+TOKEN_GUIDE
+IFS= read -r -p 'Press Enter when your token is ready, or Ctrl-C to cancel: ' ||
+    fail 'Input ended before Git setup started.'
+unset -v REPLY
+
 linux_user=$(id -un)
 cred_dir="$HOME/.config/git-vps"
 cred_file="$cred_dir/github-credentials"
@@ -129,8 +140,6 @@ fi
 printf 'OK: Git, curl, Python, flock and CA certificates are available.\n'
 
 begin 'Reading the GitHub token'
-printf '%s\n' 'Use a fine-grained token with Only select repositories and Contents: Read and write.'
-printf '%s\n' 'Token form: https://github.com/settings/personal-access-tokens/new?name=OVH-VPS-Git&contents=write'
 read_visible 'Paste GitHub token (visible in this terminal)' vps_pat
 # Reject classic tokens and accidental whitespace before making any request.
 # Avoid assuming a fixed token length, which GitHub may change.

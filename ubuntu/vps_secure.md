@@ -1,8 +1,9 @@
 # Securing an Ubuntu VPS
 
 A short checklist of what to lock down on a fresh internet-facing Ubuntu VPS, why, and how.
-For a pcprep VPS, run `sudo bash ubuntu/vps_harden.sh`. It implements the compatible
-recommendations in sections 1–7 and verifies them. The examples below are for manual
+Online VPS preparation runs `vps_harden.sh` automatically. To repeat only hardening,
+run `sudo bash ubuntu/vps_harden.sh`. It applies and verifies the compatible
+recommendations in sections 1–7. The examples below are for manual
 configuration. See the [VPS setup and documented exceptions](../docs/UBUNTU.md#choices-retained-from-the-existing-vps-setup)
 before applying an example to an existing installation.
 

@@ -272,33 +272,6 @@ configure_wsl_tailscale() {
     echo "Configured the Windows Tailscale CLI alias for new WSL shells."
 }
 
-# Robust internet check that works even when ICMP is blocked.
-net_ok() {
-  # 1) HTTPS probe (most reliable)
-  if command -v curl >/dev/null 2>&1; then
-    # should return 204 on success
-    curl -fsSI --max-time 5 https://clients3.google.com/generate_204 >/dev/null && return 0
-    # general HTTPS reachability
-    curl -fsSI --max-time 5 https://www.google.com >/dev/null && return 0
-    # SNI over a known Google IP (avoids cert mismatch)
-    curl -fsSI --max-time 5 --resolve www.google.com:443:142.250.72.14 https://www.google.com >/dev/null 2>&1 && return 0
-  fi
-
-  # 2) Raw TCP reachability (no TLS needed)
-  if command -v nc >/dev/null 2>&1; then
-    nc -zw3 142.250.72.14 443 >/dev/null 2>&1 && return 0  # Google IP:443
-    nc -zw3 1.1.1.1 443        >/dev/null 2>&1 && return 0  # Cloudflare:443
-    nc -zw3 8.8.8.8 53         >/dev/null 2>&1 && return 0  # DNS UDP/TCP often open
-  fi
-
-  # 3) Last resort: public Git over HTTPS
-  if command -v git >/dev/null 2>&1; then
-    git ls-remote https://github.com >/dev/null 2>&1 && return 0
-  fi
-
-  return 1
-}
-
 has_cuda_gpu() {
   # Prefer a direct NVIDIA runtime probe if available.
   if command -v nvidia-smi >/dev/null 2>&1; then
@@ -436,25 +409,7 @@ collect_bootstrap_inputs() {
     fi
 
     collect_git_identity
-
-    # Check if NO_NET is not set and test internet connectivity now, so an
-    # offline confirmation can never interrupt a later installation phase.
-    if [ -z "$NO_NET" ]; then
-        echo "Checking Internet connection..."
-        export NO_NET=0
-
-        if ! net_ok; then
-            echo "Internet connectivity test failed."
-            response=""
-            IFS= read -r -p "No internet detected. Continue offline? (y/N): " response || response=""
-            if ! [[ $response =~ ^[Yy]$ ]]; then
-                echo "Aborting."
-                return 1
-            fi
-            export NO_NET=1
-        fi
-    fi
-
+    select_network_mode
     echo "Startup configuration collected."
 }
 

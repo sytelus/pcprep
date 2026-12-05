@@ -106,17 +106,23 @@ checked against a SHA-256, so a different Miniconda or Zellij version also needs
 For a VPS that hosts websites through a Cloudflare Tunnel and runs coding
 agents:
 
-1. **Make sure you log in with an SSH key** (see below).
-2. **Run `bash ubuntu/prepare_new_vps.sh`** as your regular user. It is the
-   workstation setup without CUDA, PyTorch, Azure or workstation packages. It
-   first creates `sy_agent`, `sy_dev` and `sy_deploy`, and at the end upgrades
-   every installed package, since the provider's image is often weeks behind.
-   Reboot afterwards if it says so.
-3. **Run `sudo bash ubuntu/vps_harden.sh`** from your admin account. Keep that
-   terminal open. If the script stages an access change, log in from a second
-   terminal with your key and run the printed confirmation command within 10
-   minutes. The timer restores the previous SSH and firewall configuration if
-   confirmation expires. An identical rerun verifies access without starting a timer.
+1. **Log in with an SSH key** as your regular admin user and run `bash ubuntu/prepare_new_vps.sh`
+   in that terminal. It creates `sy_agent`, `sy_dev` and `sy_deploy`, runs the server
+   package setup, and upgrades the installed packages.
+2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
+   with sudo. If it stages an access change, use a second SSH login to run the
+   printed confirmation command within 10 minutes. The timer restores the previous
+   SSH and firewall configuration if confirmation expires.
+3. **Review the security report**, which runs next in the original session.
+   Its findings remain visible in the final exit status even if Git setup succeeds.
+4. **Set up GitHub access for your Linux account.** The final step, `vps_setup_git.sh`,
+   shows the token creation URL and waits for Enter. Select the repositories the VPS
+   needs. Grant **Contents** read access for cloning and pulling, or read and write
+   if it will push. Paste the token at the separate prompt. To repeat only this step,
+   run `bash ubuntu/vps_setup_git.sh`. [GitHub token settings](https://github.com/settings/personal-access-tokens/new)
+
+An offline run defers the package upgrade and all three finishing scripts. Rerun
+`NO_NET=0 bash ubuntu/prepare_new_vps.sh` when connected.
 
 ### Join the VPS to Tailscale
 
@@ -150,9 +156,9 @@ type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh shitals@<server> "umask 077; mkd
 
 On Linux, macOS or Git Bash, `ssh-copy-id shitals@<server>` does the same.
 
-Without a key, `prepare_new_vps.sh` sets up everything else, skips the `sy_*`
-accounts and tells you how to add them later. `vps_harden.sh` verifies a
-public key for the selected admin before applying host policy.
+Without a shareable key, preparation skips creating new `sy_*` accounts and prints
+the key setup instructions. Hardening checks the selected admin's own SSH key.
+If that check fails, add the key and rerun preparation to finish the remaining stages.
 
 ### The `sy_*` accounts
 
@@ -268,8 +274,9 @@ with `IdentityFile` and `IdentitiesOnly yes`.
 | `AGENT_USERS="sy_agent sy_dev"` | Reports these accounts' sudo rights and Docker access. |
 | `TUNNEL_HOSTNAME=www.example.com` | Checks the site over HTTPS through Cloudflare. |
 
-Pass an option with `env`, for example `sudo env AUTO_REBOOT=0 bash
-ubuntu/vps_harden.sh`.
+For the full setup, use `AUTO_REBOOT=0 bash ubuntu/prepare_new_vps.sh` to
+disable automatic reboots. For standalone hardening, use
+`sudo env AUTO_REBOOT=0 bash ubuntu/vps_harden.sh`.
 
 ### Check from outside
 
