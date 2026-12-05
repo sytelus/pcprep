@@ -163,7 +163,6 @@ ubuntu/prepare_new_box.sh
 ubuntu/python.sh
 ubuntu/rl.sh
 ubuntu/rundocker.sh
-ubuntu/security_status.sh
 ubuntu/setupbox.sh
 ubuntu/ssh_perms.sh
 ubuntu/start_tmux.sh
@@ -177,6 +176,7 @@ ubuntu/uninstall_miniconda.sh
 ubuntu/update_dsvm.sh
 ubuntu/verify_cuda.sh
 ubuntu/vps_harden.sh
+ubuntu/vps_sec_check.sh
 ubuntu/wsl_prep.md
 ubuntu/wsl_vpn.py
 ```

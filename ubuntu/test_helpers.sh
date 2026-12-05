@@ -137,9 +137,11 @@ SH
   chmod +x "$NVM_BIN/npm"
   printf '%s\n' 'export PATH="$HOME/.local/bin:$PATH"' > "$HOME/.bashrc"
   printf '%s\n' 'codexupdate() {' '  npm install -g @openai/codex@latest' '}' 'alias mine=true' > "$HOME/.bash_aliases"
+  mkdir -p "$HOME/.local/bin" && touch "$HOME/.local/bin/security_status.sh"
   cd "$SCRIPT_DIR"
   INSTALL_CUDA=0 bash cp_dotfiles.sh > "$TEST_ROOT/dotfiles.log" 2>&1
   [[ ! -e $HOME/.local/bin/mount_cifs.sh && -x $HOME/.local/bin/install_codex.sh ]]
+  [[ ! -e $HOME/.local/bin/security_status.sh && -x $HOME/.local/bin/vps_sec_check.sh ]]
   grep -Fxq '  "$HOME/.local/bin/install_codex.sh"' "$HOME/.bash_aliases"
   grep -Fxq 'alias mine=true' "$HOME/.bash_aliases"
 

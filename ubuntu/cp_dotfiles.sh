@@ -82,13 +82,17 @@ fi
 # an older revision, while the dotfiles above retain no-clobber semantics.
 helpers=(
   install_codex.sh rundocker.sh azmount.sh azunmount.sh start_tmux.sh sysinfo.sh
-  treesize.sh measure_flops.py kill_vscode_srv.sh security_status.sh unban.sh
+  treesize.sh measure_flops.py kill_vscode_srv.sh vps_sec_check.sh unban.sh
 )
 if bool_is_true "$INSTALL_CUDA"; then
   helpers+=(mount_cifs.sh)
 fi
 for helper in "${helpers[@]}"; do
   install -v -m 0755 -- "$helper" "$HOME/.local/bin/$helper"
+done
+# Helpers that were removed from the repository; vps_sec_check.sh replaced security_status.sh.
+for retired in security_status.sh; do
+  rm -fv -- "$HOME/.local/bin/$retired"
 done
 
 # Older copies would reinstall npm Codex on the next update. Match only the

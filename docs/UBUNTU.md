@@ -214,6 +214,9 @@ and takes about half a minute:
 ubuntu/vps_sec_check.sh --since 2026-11-24
 ```
 
+`cp_dotfiles.sh` also installs it as `~/.local/bin/vps_sec_check.sh`, so it
+runs from any directory.
+
 **Part A** looks for signs of a break-in: logins and failed attempts, new
 accounts and sudo rights, SSH keys, cron/systemd/PAM persistence, odd
 processes and connections, unknown SUID programs, package files that no longer
@@ -283,7 +286,7 @@ was already open, run `source ~/.bash_aliases` first.
   removes a lot, so read it first.
 - **System and storage:** `add_user.sh`, `azmount.sh`, `azunmount.sh`,
   `mount_cifs.sh`, `wsl_vpn.py`, `killer_wifi.sh`, `cpu_cap.sh`,
-  `update_dsvm.sh`, `security_status.sh`, `unban.sh`, `system.sh`, `sysinfo.sh`,
+  `update_dsvm.sh`, `unban.sh`, `system.sh`, `sysinfo.sh`,
   `treesize.sh`, `kill_vscode_srv.sh`. Some need root, change persistent
   settings or stop services.
 - **Kubernetes:** `kubectl.sh` adds the signed Kubernetes repository, and

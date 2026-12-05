@@ -63,7 +63,7 @@
 #
 # TEST HOOKS (used by test_vps_sec_check.py; not needed normally)
 #   VPS_SEC_ALLOW_NONROOT=1  run without root (checks will report errors)
-#   VPS_SEC_AUTHLOG_DIR      directory holding auth.log* (default /var/log)
+#   VPS_SEC_AUTHLOG_DIR      directory holding auth.log* and dpkg.log* (default /var/log)
 #   VPS_SEC_SSHD_DIR         sshd config directory for change dates (default /etc/ssh)
 
 set -uo pipefail
@@ -824,6 +824,22 @@ check_files() {
 }
 
 check_integrity() {
+    # Packages installed or removed in the window: an intruder's tools show up here too.
+    local dlogs=()
+    shopt -s nullglob; dlogs=("$AUTHLOG_DIR"/dpkg.log*); shopt -u nullglob
+    if ((${#dlogs[@]})); then
+        local pk
+        pk=$(zcat -f -- "${dlogs[@]}" | awk -v s="$SINCE" '($3 == "install" || $3 == "remove" || $3 == "purge") && ($1 " " $2) >= s {
+                 print $1 " " substr($2, 1, 5) "  " $3 "  " $4 }' | sort -u)
+        if [[ -n $pk ]]; then
+            info "$(grep -c ' install ' <<< "$pk") package install(s) and $(grep -cE ' (remove|purge) ' <<< "$pk") removal(s) since $SINCE (upgrades not counted; listed in details) — confirm you made them"
+            detail "Packages installed/removed since $SINCE:" "$(sed 's/^/  /' <<< "$pk")"
+        else
+            ok "no packages installed or removed since $SINCE (upgrades aside)"
+        fi
+    else
+        info "no $AUTHLOG_DIR/dpkg.log files, so package install history is unavailable"
+    fi
     if ((QUICK)); then info "skipped (--quick); run without --quick to verify package files"; return 0; fi
     local out rc=0
     out=$(dpkg --verify 2>"$WORK/dpkg.err") || rc=$?

@@ -156,6 +156,11 @@ WORK="{self.work}"; : >> "$WORK/findings"
         self.stub("apt-get", 'printf "%s\\n" "Inst libfoo [1.0] (1.1 Ubuntu:26.04/resolute-security [amd64])" '
                              '"Inst gh [2.0] (2.1 GitHub:stable [amd64])"')
         self.stub("apt-mark", "true")
+        (self.logdir / "dpkg.log").write_text(
+            "2025-12-31 23:00:00 install old:amd64 <none> 1\n"
+            "2026-06-01 10:00:00 install nmap:amd64 <none> 7.9\n"
+            "2026-06-01 10:00:01 upgrade perl:amd64 5.40.0 5.40.1\n"
+            "2026-06-02 11:00:00 purge pollinate:all 4.33 <none>\n")
         self.bash("parse_args --since 2026-01-01; CUR_ID=sshcfg; check_sshcfg; CUR_ID=integrity; check_integrity; "
                   "CUR_ID=updates; check_updates")
         crit, warn, info = self.findings("CRIT"), self.findings("WARN"), self.findings("INFO")
@@ -167,6 +172,11 @@ WORK="{self.work}"; : >> "$WORK/findings"
         self.assertTrue(any("modified (checksum mismatch): /usr/bin/evil" in m for m in crit), crit)
         self.assertTrue(any("were deleted: /usr/lib/gone.so" in m for m in warn), warn)
         self.assertTrue(any("under /etc are missing" in m for m in info), info)
+        self.assertTrue(any(m.startswith("1 package install(s) and 1 removal(s) since 2026-01-01") for m in info), info)
+        details = (self.work / "detail.integrity").read_text()
+        self.assertIn("install  nmap:amd64", details)
+        self.assertNotIn("old:amd64", details)  # before the window
+        self.assertNotIn("perl", details)  # upgrades are routine
         self.assertTrue(any(m.startswith("1 security update(s) waiting: libfoo") for m in warn), warn)
         self.assertIn("1 non-security update(s) available", info)
         self.assertFalse(self.findings("ERROR"))
