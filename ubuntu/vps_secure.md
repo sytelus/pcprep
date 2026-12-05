@@ -356,6 +356,10 @@ tailscale ping vps                          # "via <ip>:41641" = direct; "via DE
 
 ## Quick verification
 
+`ubuntu/vps_sec_check.sh` checks everything in this document, and looks for
+signs of a break-in, in one read-only report. Run it after any change and every
+few weeks. The commands below check a few items by hand.
+
 ```bash
 sudo sshd -T | grep -E 'passwordauth|permitroot|allowtcp|allowusers'
 sudo ufw status verbose           # 22/tcp only on tailscale0
