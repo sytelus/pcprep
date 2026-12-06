@@ -30,14 +30,14 @@ It then runs, in order:
 ```text
 cp_dotfiles.sh      shell, SSH, editor and agent settings
 gitconfig.sh        Git identity and defaults
-min_system.sh       core packages and build tools
+min_system.sh       core packages, build tools, and system-wide Node.js LTS with npm
 install_tailscale.sh  Tailscale update policy and boot startup
 install_mise.sh     mise from its signed APT repository
 install_server_tools.sh  cloudflared, Caddy, Cockpit, sysstat and etckeeper (servers only)
 (CUDA or WSL extras, when they apply)
 extra_install.sh    everyday command-line tools
                     a check that automatic security updates work
-install_miniconda.sh, then Python packages, Node.js, Codex and Claude Code
+install_miniconda.sh, then Python packages, Claude Code and Codex
 ```
 
 ### Switches
@@ -56,9 +56,21 @@ install_miniconda.sh, then Python packages, Node.js, Codex and Claude Code
 These switches affect what gets installed. They don't remove anything an earlier
 run installed.
 
+**Node.js and npm** are available to every account at `/usr/bin/node` and
+`/usr/bin/npm`, including noninteractive SSH sessions. Both the workstation
+and VPS setups use `install_node.sh`. To install just Node.js on an existing
+machine, run `bash ubuntu/install_node.sh` from the repository root.
+Each online run selects the latest LTS major from the Node.js release index
+and installs the available package from NodeSource's signed APT repository.
+If APT would remove other packages, setup stops and prints a command to inspect
+the proposed changes. Unattended upgrades can apply updates within that major.
+A shell with NVM active may still select its per-user version. Use
+`command -v node` to see which one your shell uses and `/usr/bin/node --version`
+to check the shared installation. [Node.js releases](https://nodejs.org/en/about/previous-releases)
+
 **Versions** have reviewed defaults that you can override: `CUDA_VERSION` (13.2
 on 24.04, 13.3 on 26.04), `PYTHON_VERSION` (3.14), `PYTORCH_VERSION` and
-`TORCHVISION_VERSION` (2.13.0 and 0.28.0), `NVM_VERSION` (0.41.0),
+`TORCHVISION_VERSION` (2.13.0 and 0.28.0),
 `MINICONDA_VERSION` (26.5.3-1) and `ZELLIJ_VERSION` (0.46.0). Downloads are
 checked against a SHA-256, so a different Miniconda or Zellij version also needs
 `MINICONDA_SHA256`, or `ZELLIJ_SHA256_X86_64` or `ZELLIJ_SHA256_AARCH64`.
@@ -192,8 +204,8 @@ With `INSTALL_SERVER_PACKAGES=1` (the VPS default), `install_server_tools.sh` in
 signing key matches a pinned fingerprint. An existing entry for the same
 repository is left alone. Before installing, each package's candidate must come
 from the repository that later updates it. `53pcprep-app-updates` lets
-unattended-upgrades update mise, cloudflared and Caddy. The setup's update check
-confirms each one is eligible.
+unattended-upgrades update Node.js, mise, cloudflared and Caddy. The setup's
+update check confirms each one is eligible.
 
 UFW blocks Caddy and Cockpit from the internet. Tailscale accepts tailnet traffic
 before UFW, so every device on your tailnet can reach them. `vps_sec_check.sh`

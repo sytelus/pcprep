@@ -31,7 +31,7 @@ state; that integration coverage is deferred in TODO item 14.
 
 Multiple scripts download and execute shell installers, package-manager output,
 Git branch heads, or release binaries. Examples include Homebrew, Miniconda or
-Miniforge, rustup, Claude Code, Codex, NVM, Oh My Zsh, AzCopy, Zellij, and ML
+Miniforge, rustup, Claude Code, Codex, Oh My Zsh, AzCopy, Zellij, and ML
 packages. Docker images use mutable tags and most language dependencies are not
 locked.
 

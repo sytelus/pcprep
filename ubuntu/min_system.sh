@@ -3,11 +3,12 @@
 set -euo pipefail
 #set -o xtrace
 
-. "$(dirname -- "${BASH_SOURCE[0]}")/bootstrap_options.sh"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=ubuntu/bootstrap_options.sh
+. "$script_dir/bootstrap_options.sh"
 export DEBIAN_FRONTEND=${DEBIAN_FRONTEND:-noninteractive}
 export NO_NET=${NO_NET:-0}
 export INSTALL_FUN_PACKAGES=${INSTALL_FUN_PACKAGES:-0}
-export NVM_VERSION=${NVM_VERSION:-0.41.0}
 export ALLOW_UNSUPPORTED_AZURE_CLI=${ALLOW_UNSUPPORTED_AZURE_CLI:-0}
 export AZURE_CLI_FALLBACK_SUITE=${AZURE_CLI_FALLBACK_SUITE:-noble}
 export INSTALL_TOOLCHAIN_TEST_PPA=${INSTALL_TOOLCHAIN_TEST_PPA:-0}
@@ -348,42 +349,11 @@ install_github_cli() {
 }
 
 install_user_tools() {
-    local installed_nvm_version=""
-
     mkdir -p "$HOME/.local/bin"
 
     if ! command -v micro >/dev/null 2>&1; then
         (cd "$HOME/.local/bin" && curl https://getmic.ro | MICRO_DESTDIR="$HOME/.local" sh) || warn "micro installer failed."
     fi
-
-    export NVM_DIR="$HOME/.nvm"
-    set +u
-    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-    if command -v nvm >/dev/null 2>&1; then
-        installed_nvm_version=$(nvm --version)
-    fi
-    set -u
-
-    if [ "$installed_nvm_version" != "$NVM_VERSION" ]; then
-        log "Installing NVM $NVM_VERSION (found ${installed_nvm_version:-none})."
-        curl -fsSL "https://raw.githubusercontent.com/nvm-sh/nvm/v${NVM_VERSION}/install.sh" \
-            | bash \
-            || warn "nvm installer failed."
-    fi
-
-    set +u
-    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-    [ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
-    command -v nvm >/dev/null 2>&1 \
-        || { set -u; warn "NVM is unavailable after installation."; return 1; }
-    installed_nvm_version=$(nvm --version)
-    [ "$installed_nvm_version" = "$NVM_VERSION" ] \
-        || { set -u; warn "Expected NVM $NVM_VERSION, found $installed_nvm_version."; return 1; }
-    nvm install --lts || { set -u; warn "nvm failed to install latest LTS Node."; return 1; }
-    nvm use --lts || { set -u; warn "nvm failed to activate latest LTS Node."; return 1; }
-    nvm alias default 'lts/*' \
-        || { set -u; warn "nvm failed to make the LTS release the default Node."; return 1; }
-    set -u
 
     install_zellij
     install_rusage
@@ -471,6 +441,7 @@ log "Arch(uname)=$ARCH, Arch(deb)=$ARCH_DEB, WSL=$IS_WSL, NO_NET=$NO_NET"
 
 enable_ubuntu_components
 install_core_packages
+bash "$script_dir/install_node.sh"
 install_workstation_packages
 if bool_is_true "$INSTALL_FUN_PACKAGES"; then
     install_desktop_and_fun_packages
@@ -485,7 +456,7 @@ install_pkg zsh || true
 bash install_rust.sh || warn "Rust installation failed."
 install_user_tools
 
-required_commands=(git curl wget tar npm node cmake g++ tmux zsh)
+required_commands=(git curl wget tar cmake g++ tmux zsh)
 missing_commands=()
 for required in "${required_commands[@]}"; do
     command -v "$required" >/dev/null 2>&1 || missing_commands+=("$required")

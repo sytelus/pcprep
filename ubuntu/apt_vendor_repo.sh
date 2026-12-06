@@ -10,7 +10,7 @@
 #
 # install_app_update_policy SCRIPT_DIR
 #   Installs 53pcprep-app-updates, which lets unattended-upgrades update packages
-#   from the vendor repositories pcprep adds (mise, cloudflared, Caddy).
+#   from the vendor repositories pcprep adds (NodeSource, mise, cloudflared, Caddy).
 #
 # Callers define die() and run with set -e. Tests point PCPREP_APT_ROOT at a
 # fixture instead of / (keyrings, sources and apt.conf.d live under it).
@@ -57,7 +57,7 @@ add_vendor_repo() {
 install_app_update_policy() {
     local root=${PCPREP_APT_ROOT:-}
     sudo install -D -m 0644 -- "$1/53pcprep-app-updates" "$root/etc/apt/apt.conf.d/53pcprep-app-updates"
-    echo "Installed the unattended-upgrades rule for mise, cloudflared and Caddy."
+    echo "Installed the unattended-upgrades rule for Node.js, mise, cloudflared and Caddy."
 }
 
 # "VERSION URL" for the version APT would install and the first repository offering it.

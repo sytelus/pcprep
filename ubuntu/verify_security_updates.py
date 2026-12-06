@@ -31,6 +31,7 @@ def verify_apt_policy(apt_pkg, path):
 # Packages from vendor repositories pcprep adds, as (package, site, Release origin).
 TAILSCALE = ("tailscale", "pkgs.tailscale.com", "Tailscale")
 APP_PACKAGES = (
+    ("nodejs", "deb.nodesource.com", ". nodistro"),
     ("mise", "mise.jdx.dev", "mise repository"),
     ("cloudflared", "pkg.cloudflare.com", "cloudflared"),
     ("caddy", "dl.cloudsmith.io", "cloudsmith/caddy/stable"),
@@ -135,7 +136,7 @@ if __name__ == "__main__":
     parser.add_argument("--tailscale-policy", metavar="APT_FILE",
                         help="check the Tailscale origin policy and the installed package's upgrade eligibility")
     parser.add_argument("--app-policy", metavar="APT_FILE",
-                        help="check the mise/cloudflared/Caddy origin policy and each installed package's eligibility")
+                        help="check the vendor origin policy and each installed package's eligibility")
     try:
         args = parser.parse_args()
         main(args.vps_policy, args.tailscale_policy, args.app_policy)

@@ -1,4 +1,4 @@
-"""Exercise the vendor APT repository helper and the mise/server-tool installers offline.
+"""Exercise the vendor APT repository helper and the Node.js, mise and server installers offline.
 
 APT, curl, gpg and sudo are stubs. PCPREP_APT_ROOT redirects keyrings, source
 lists and apt.conf.d into a temporary directory, so nothing touches the host.
@@ -53,7 +53,8 @@ class VendorRepoTest(unittest.TestCase):
         self.stub("sudo", 'case "$1" in -n|-v) exit 0;; esac; exec "$@"')
         self.stub("apt-get", 'test "$1" = indextargets && cat "$FIXTURE/targets"; true')
         self.stub("apt-cache", 'cat "$FIXTURE/policy"')
-        self.stub("curl", 'while [ "$1" != -o ]; do shift; done; echo "-----BEGIN PGP PUBLIC KEY BLOCK-----" > "$2"')
+        self.stub("curl", 'if [[ ${!#} == https://nodejs.org/dist/index.json ]]; then cat "$FIXTURE/releases"; exit; fi\n'
+                         'while [ "$1" != -o ]; do shift; done; echo "-----BEGIN PGP PUBLIC KEY BLOCK-----" > "$2"')
         self.stub("gpg", 'case "$*" in *--dearmor*) while [ "$1" != -o ]; do shift; done; echo binary > "$2";; '
                          '*--show-keys*) echo "fpr:::::::::$(cat "$FIXTURE/fpr"):";; esac')
         self.stub("dpkg", "echo amd64")
@@ -102,6 +103,73 @@ class VendorRepoTest(unittest.TestCase):
         self.assertIn("2.10.2 https://dl.cloudsmith.io/public/caddy/stable/deb/debian", self.helper("apt_candidate_source caddy")[1])
         (self.root / "policy").write_text(POLICY_MISE_FROM_ARCHIVE)
         self.assertIn("2026.1.0 http://archive.ubuntu.com/ubuntu", self.helper("apt_candidate_source mise")[1])
+
+    def node_fixture(self):
+        (self.root / "releases").write_text('[{"version":"v27.0.0","lts":false},'
+                                            '{"version":"v24.9.0","lts":"Krypton"},'
+                                            '{"version":"v26.9.0","lts":"Lithium"}]')
+        (self.root / "fpr").write_text("6F71F525282841EEDAF851B42F59B5F99B1BE0B4")
+        (self.root / "policy").write_text("nodejs:\n  Candidate: 26.9.0-1nodesource1\n  Version table:\n"
+                                         "     26.9.0-1nodesource1 500\n"
+                                         "        500 https://deb.nodesource.com/node_26.x nodistro/main amd64 Packages\n")
+        # Shadow system Node just as an active per-user NVM installation would.
+        self.stub("node", "exit 91")
+        self.stub("npm", "exit 92")
+        system_bin = self.apt_root / "usr/bin"
+        system_bin.mkdir(parents=True)
+        node = system_bin / "node"
+        node.write_text('#!/bin/sh\ncase "$1" in --version) echo v26.9.0;; */npm) echo 11.0.0;; *) exit 1;; esac\n')
+        node.chmod(0o755)
+        npm = system_bin / "npm"
+        npm.write_text("#!/usr/bin/env node\n")
+        npm.chmod(0o755)
+        return system_bin
+
+    def test_system_node_uses_latest_lts_and_verifies_npm_with_system_node(self):
+        self.node_fixture()
+        code, out, calls = self.run_script("install_node.sh")
+        self.assertEqual(code, 0, out)
+        self.assertIn("node_26.x nodistro main", (self.apt_root / "etc/apt/sources.list.d/pcprep-nodejs.list").read_text())
+        self.assertIn("apt-get install -y --no-remove --no-install-recommends nodejs=26.9.0-1nodesource1", calls)
+        self.assertIn("Verified system-wide Node.js v26.9.0", out)
+        self.assertIn("npm 11.0.0", out)
+        self.assertIn("current PATH selects", out)
+        self.assertIn("site=deb.nodesource.com,origin=. nodistro",
+                      (self.apt_root / "etc/apt/apt.conf.d/53pcprep-app-updates").read_text())
+
+    def test_node_install_failure_stops_before_reporting_success(self):
+        self.node_fixture()
+        self.stub("apt-get", 'if [[ $1 == install ]]; then exit 100; fi')
+        code, out, calls = self.run_script("install_node.sh")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--no-remove", calls)
+        self.assertIn("apt-get -s install nodejs=26.9.0-1nodesource1", out)
+        self.assertNotIn("Verified system-wide", out)
+        self.assertFalse((self.apt_root / "etc/apt/apt.conf.d/53pcprep-app-updates").exists())
+
+    def test_system_node_refuses_a_candidate_from_the_wrong_source_or_series(self):
+        self.node_fixture()
+        policy = self.root / "policy"
+        valid = policy.read_text()
+        for old, new in (("node_26.x", "node_27.x"), ("26.9.0", "24.9.0")):
+            with self.subTest(replacement=new):
+                policy.write_text(valid.replace(old, new))
+                code, out, calls = self.run_script("install_node.sh")
+                self.assertNotEqual(code, 0)
+                self.assertIn("Expected Node.js 26.x", out)
+                self.assertNotIn("apt-get install", calls)
+
+    def test_offline_node_requires_the_shared_binaries(self):
+        system_bin = self.node_fixture()
+        self.env["NO_NET"] = "1"
+        code, out, calls = self.run_script("install_node.sh")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(calls, "")
+        (system_bin / "node").unlink()
+        code, out, calls = self.run_script("install_node.sh")
+        self.assertNotEqual(code, 0)
+        self.assertIn("Could not run", out)
+        self.assertEqual(calls, "")
 
     def test_install_mise_uses_the_vendor_package_and_update_rule(self):
         code, out, calls = self.run_script("install_mise.sh")

@@ -299,23 +299,6 @@ has_aligned_cuda_toolkit() {
     "$nvcc" --version 2>/dev/null | grep -Fq "release ${CUDA_VERSION},"
 }
 
-activate_nvm_lts() {
-    export NVM_DIR="$HOME/.nvm"
-    set +u
-    # shellcheck disable=SC1091
-    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-    if ! command -v nvm >/dev/null 2>&1; then
-        set -u
-        echo "NVM is unavailable; cannot activate the current Node.js LTS release." >&2
-        return 1
-    fi
-    nvm use --lts >/dev/null || {
-        set -u
-        return 1
-    }
-    set -u
-}
-
 apt_has_candidate() {
     apt-cache policy "$1" 2>/dev/null \
         | awk '/Candidate:/ {print $2}' \
@@ -504,8 +487,7 @@ if [ "$IS_WSL" = "1" ]; then
     bash ssh_perms.sh
 fi
 
-# The NVM installer can fetch from GitHub. Remove pcprep's old URL rewrite
-# before that fetch, including on minimal images where Git is not preinstalled.
+# Configure Git before later installers fetch from GitHub, including on minimal images.
 if ! command -v git >/dev/null 2>&1 && [ "$NO_NET" = "0" ]; then
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends git
@@ -581,12 +563,11 @@ if [ "$NO_NET" = "0" ]; then
     # install Claude Code
     curl -fsSL https://claude.ai/install.sh | bash
 
-    # Load the Node LTS installed by the child process for the final checks.
-    activate_nvm_lts
-    bash install_codex.sh
+    # Keep any existing per-user NVM packages available for manual cleanup.
+    env -u NVM_BIN bash install_codex.sh
 fi
 
-required_commands=(git curl npm node)
+required_commands=(git curl /usr/bin/npm /usr/bin/node)
 if [ "$NO_NET" = "0" ]; then
     required_commands+=("$HOME/miniconda3/bin/conda" "$HOME/miniconda3/bin/python")
 fi

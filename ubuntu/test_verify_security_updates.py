@@ -129,6 +129,7 @@ class SecurityUpdatesTest(unittest.TestCase):
         with redirect_stdout(out):
             verify.main(app_policy="53pcprep-app-updates")
         self.assertIn("cloudflared 2026.1 is eligible for unattended upgrades from pkg.cloudflare.com", out.getvalue())
+        self.assertIn("The nodejs update rule is ready", out.getvalue())
         self.assertIn("The mise update rule is ready", out.getvalue())
         index.origin = "someone-else"  # same host, different repository
         with self.assertRaisesRegex(SystemExit, "No eligible cloudflared APT candidate from pkg.cloudflare.com"):
