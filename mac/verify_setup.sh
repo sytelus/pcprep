@@ -59,6 +59,7 @@ EXPECT_GO="${EXPECT_GO:-1}"
 EXPECT_TAILSCALE="${EXPECT_TAILSCALE:-1}"
 EXPECT_LLAMA_CPP="${EXPECT_LLAMA_CPP:-1}"
 EXPECT_EXTRA_CLIS="${EXPECT_EXTRA_CLIS:-1}"
+EXPECT_AZURE_STORAGE_EXPLORER="${EXPECT_AZURE_STORAGE_EXPLORER:-1}"
 EXPECT_FIREFOX="${EXPECT_FIREFOX:-1}"
 EXPECT_CHROME="${EXPECT_CHROME:-1}"
 MINICONDA_DIR="${MINICONDA_DIR:-$HOME/miniconda3}"
@@ -240,6 +241,22 @@ check_python_import_stack() {
     pass "$check_label"
   else
     fail "$check_label"
+  fi
+}
+
+check_miniconda_auto_activate_disabled() {
+  local conda_bin="$1"
+  local config_dump
+
+  if ! config_dump="$("$conda_bin" config --show 2>/dev/null)"; then
+    fail "Miniconda is installed but conda config could not be queried."
+    return
+  fi
+
+  if grep -Eiq '^[[:space:]]*auto_activate(_base)?:[[:space:]]*false[[:space:]]*$' <<< "$config_dump"; then
+    pass "Miniconda auto_activate_base is disabled."
+  else
+    fail "Miniconda is installed but auto_activate_base is not disabled."
   fi
 }
 
@@ -450,11 +467,13 @@ check_command zellij "zellij"
 check_command pv "pv"
 check_command micro "micro"
 check_command fdupes "fdupes"
+check_command locate "locate"
 check_command xz "xz"
 check_brew_formula screen "GNU Screen"
 check_command cmake "CMake"
 check_command ninja "Ninja"
 check_command pkg-config "pkg-config"
+check_command swig "SWIG"
 check_command "python${PYTHON_MINOR}" "Python ${PYTHON_MINOR} (from ${PYTHON_FORMULA})"
 check_c_cpp_toolchain
 
@@ -502,6 +521,16 @@ if bool_is_true "$EXPECT_GUI_APPS"; then
     "/Applications/iTerm.app" \
     "$HOME/Applications/iTerm.app"
   check_brew_cask_or_app_bundle \
+    ghostty \
+    "Ghostty" \
+    "/Applications/Ghostty.app" \
+    "$HOME/Applications/Ghostty.app"
+  check_brew_cask_or_app_bundle \
+    openinterminal \
+    "OpenInTerminal" \
+    "/Applications/OpenInTerminal.app" \
+    "$HOME/Applications/OpenInTerminal.app"
+  check_brew_cask_or_app_bundle \
     visual-studio-code \
     "Visual Studio Code" \
     "/Applications/Visual Studio Code.app" \
@@ -511,6 +540,11 @@ if bool_is_true "$EXPECT_GUI_APPS"; then
     "Rectangle" \
     "/Applications/Rectangle.app" \
     "$HOME/Applications/Rectangle.app"
+  check_brew_cask_or_app_bundle \
+    vlc \
+    "VLC media player" \
+    "/Applications/VLC.app" \
+    "$HOME/Applications/VLC.app"
   # Code CLI is a user-local symlink created by maybe_link_vscode_cli, not a
   # cask file, so check it explicitly.
   check_command code "VS Code CLI"
@@ -562,15 +596,7 @@ fi
 if bool_is_true "$EXPECT_MINICONDA"; then
   if [ -x "$MINICONDA_DIR/bin/conda" ]; then
     pass "Miniconda is installed at $MINICONDA_DIR."
-    if "$MINICONDA_DIR/bin/conda" config --show auto_activate_base >/dev/null 2>&1; then
-      if "$MINICONDA_DIR/bin/conda" config --show auto_activate_base 2>/dev/null | grep -Eq 'auto_activate_base: false'; then
-        pass "Miniconda auto_activate_base is disabled."
-      else
-        fail "Miniconda is installed but auto_activate_base is not disabled."
-      fi
-    else
-      fail "Miniconda is installed but conda config could not be queried."
-    fi
+    check_miniconda_auto_activate_disabled "$MINICONDA_DIR/bin/conda"
   else
     fail "Expected Miniconda install is missing at $MINICONDA_DIR."
   fi
@@ -610,6 +636,12 @@ if bool_is_true "$EXPECT_DEV_FONTS"; then
   check_brew_cask font-jetbrains-mono     "JetBrains Mono"
   check_brew_cask font-meslo-lg-nerd-font "MesloLG Nerd Font"
   check_brew_cask font-fira-code          "Fira Code"
+  check_brew_cask font-powerline-symbols  "Powerline Symbols"
+  check_brew_cask_or_app_bundle \
+    fontbase \
+    "FontBase" \
+    "/Applications/FontBase.app" \
+    "$HOME/Applications/FontBase.app"
 fi
 
 if bool_is_true "$EXPECT_DOTFILES"; then
@@ -622,7 +654,8 @@ if bool_is_true "$EXPECT_POWERLEVEL10K"; then
 fi
 
 if bool_is_true "$EXPECT_EXTRA_CLIS"; then
-  check_command tldr "tldr (tlrc formula)"
+  check_brew_formula tlrc "TLDR client"
+  check_command tldr "TLDR client command"
   check_brew_formula ncdu "ncdu"
   check_brew_formula moreutils "moreutils"
   check_command rename "rename"
@@ -646,11 +679,30 @@ if bool_is_true "$EXPECT_EXTRA_CLIS"; then
   check_brew_formula sevenzip "7-Zip"
   check_command unar "unar"
   check_command ffmpeg "FFmpeg"
+  check_command hugo "Hugo"
+  check_brew_formula texlive "TeX Live"
+  check_brew_formula dotnet ".NET SDK/runtime"
+  check_command dotnet ".NET CLI"
+  check_brew_formula mono "Mono"
+  check_command mono "Mono command"
+  check_brew_formula dosbox-staging "DOSBox Staging"
+  check_brew_formula gtm "Git Time Metric"
+  check_command gtm "Git Time Metric command"
+  check_command mgitstatus "multi-git-status"
   check_brew_cask_or_app_bundle \
     appcleaner \
     "AppCleaner" \
     "/Applications/AppCleaner.app" \
     "$HOME/Applications/AppCleaner.app"
+fi
+
+if bool_is_true "$EXPECT_AZURE_STORAGE_EXPLORER"; then
+  check_brew_cask_or_app_bundle \
+    microsoft-azure-storage-explorer \
+    "Azure Storage Explorer" \
+    "/Applications/Microsoft Azure Storage Explorer.app" \
+    "$HOME/Applications/Microsoft Azure Storage Explorer.app"
+  check_command dotnet ".NET runtime for Azure Storage Explorer"
 fi
 
 if bool_is_true "$EXPECT_FIREFOX"; then
