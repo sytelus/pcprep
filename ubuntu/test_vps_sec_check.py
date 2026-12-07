@@ -230,7 +230,7 @@ run_checks; print_report; print_summary; echo "EXIT=$EXIT_CODE"
 class RemoteAccess(SecCheck):
     """The lockout check, with only the listed real tools on PATH so a tool can be 'not installed'."""
     TOOLS = ("bash awk sed grep cut tr wc date stat getent head tail python3 cat sort uniq paste column "
-             "mktemp rm df id ls od readlink touch mkdir chmod env locale").split()
+             "mktemp rm df id ls od readlink touch mkdir chmod env locale find").split()
 
     def setUp(self):
         super().setUp()
@@ -272,7 +272,8 @@ class RemoteAccess(SecCheck):
                                            "To                         Action      From\n" + "\n".join(rules) + "\n")
 
     def run_access(self):
-        self.bash("parse_args --since 2026-01-01; CUR_ID=access; check_access", env_extra={"PATH": self.path})
+        self.bash("parse_args --since 2026-01-01; CUR_ID=access; check_access",
+                  env_extra={"PATH": self.path, "VPS_SEC_GUARD_STATE": str(self.root / "guard.json")})
         return self.findings("CRIT"), self.findings("OK")
 
     def test_closed_ssh_with_broken_tailscale_is_a_lockout_risk(self):
@@ -292,6 +293,14 @@ class RemoteAccess(SecCheck):
         self.assertEqual(crit, [])
         self.assertTrue(any(m.startswith("SSH is closed to the internet and reachable over Tailscale (100.64.0.5)") for m in ok), ok)
         self.assertTrue(any("can log in over SSH with a key and use sudo" in m for m in ok), ok)
+        self.assertTrue(any("nothing would open SSH" in m for m in self.findings("WARN")))
+        (self.work / "findings").write_text("")
+        (self.root / "active").write_text("tailscaled\npcprep-ssh-guard.timer\n")
+        _, ok = self.run_access()  # it is on, but did not run lately
+        self.assertFalse(any("SSH opens to the internet by itself" in m for m in ok), ok)
+        (self.root / "guard.json").write_text("{}")
+        _, ok = self.run_access()
+        self.assertTrue(any("SSH opens to the internet by itself" in m for m in ok), ok)
 
     def test_tailscale_missing_matters_only_when_ssh_is_closed(self):
         (self.root / "enabled").write_text("ssh.socket\nufw\n")

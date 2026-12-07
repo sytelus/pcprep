@@ -12,11 +12,15 @@ for 30 to 45 minutes without questions:
   4. Set up the server     prepare_new_vps.sh: tools, updates and hardening
   5. Keep the new settings by logging in again, or the server undoes them in 10 minutes
   6. Close the old doors   the provider's login, and ssh from the internet
-  7. Restart               and check that you can still get in. If not, ssh opens again.
+  7. Restart               and check that you can still get in
   8. Check security        vps_sec_check.sh, a full report
 
 If anything fails, fix what it says and run the same command again. Finished steps are
-quick and safe to repeat, and your answers are remembered, except secrets.
+quick and safe to repeat, and your answers are remembered, except secrets. If Tailscale ever
+fails on the server, it opens ssh to the internet by itself, for your ssh key only, so that
+you are not locked out (vps_ssh_guard.py).
+
+Next, to host websites on it: https://github.com/sytelus/vpsman
 
 To give secrets without being asked, set these environment variables:
   VPS_LOGIN_PASSWORD   the provider's password
@@ -30,10 +34,10 @@ from __future__ import annotations
 
 import argparse
 import base64
-import codecs
 import contextlib
 import datetime
 import getpass
+import io
 import ipaddress
 import json
 import os
@@ -47,12 +51,14 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
 
 import tailscale_join_settings as tailscale_api
+from vps_screen import Screen, clock
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
@@ -70,40 +76,6 @@ class Stop(Exception):
 
 # ---------------------------------------------------------------- talking to you
 
-class Screen:
-    """Everything shown also goes to a log file, which never holds a secret."""
-
-    def __init__(self):
-        self.log = None
-        self.color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-        if os.name == "nt":
-            os.system("")  # lets an older Windows console show colors
-        for stream in (sys.stdout, sys.stderr):
-            if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8", errors="replace")
-
-    def write(self, text, end="\n"):
-        print(text, end=end, flush=True, file=sys.__stdout__)
-        if self.log:
-            self.log.write(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text) + end)
-            self.log.flush()
-
-    def paint(self, code, text):
-        return f"\x1b[{code}m{text}\x1b[0m" if self.color else text
-
-    def title(self, text):
-        self.write("\n" + self.paint("1;36", f"==> {text}"))
-
-    def ok(self, text):
-        self.write(self.paint("32", "  OK  ") + text)
-
-    def note(self, text):
-        self.write("      " + text.replace("\n", "\n      "))
-
-    def warn(self, text):
-        self.write(self.paint("1;33", "  !!  ") + text.replace("\n", "\n      "))
-
-
 screen = Screen()
 #: What the user still has to do, listed at the end.
 left_to_do = []
@@ -116,7 +88,9 @@ def ask(question, default="", check=None, secret=False, why=""):
             return default
         raise Stop(f"{question}: no answer given, and there is no terminal to ask in. See --help.")
     if why:
-        screen.note(why)
+        screen.write("")
+        for text in why.split("\n"):
+            screen.write(screen.paint("2", f"  {text}"))
     while True:
         prompt = f"  {question}{f' [{default}]' if default and not secret else ''}: "
         answer = (getpass.getpass(prompt) if secret else input(prompt)).strip() or default
@@ -217,6 +191,8 @@ class Login:
             process.kill()
             if timer:
                 timer.cancel()
+            if show:
+                screen.rest()
         if not mixed:
             with errors:
                 errors.seek(0)
@@ -531,6 +507,17 @@ def questions_after_login(options, saved, joined):
 
 # ---------------------------------------------------------------- the steps
 
+def apps_on(login):
+    """Programs of yours that the server already runs."""
+    script = r"""
+systemctl list-units --type=service --state=running --plain --no-legend 2>/dev/null | while read -r unit _; do
+    case $unit in cloudflared.service|pcprep-*|ssh*|user@*) continue ;; esac
+    case $(systemctl show --property=FragmentPath --value "$unit") in /etc/systemd/system/*) echo "${unit%.service}" ;; esac
+done
+"""
+    return login.run(script, check=False)[1].split()
+
+
 def make_account(provider, options, public_key):
     """Step 1, with the provider's login."""
     folder = provider.run("mktemp -d")[1]
@@ -544,9 +531,9 @@ def make_account(provider, options, public_key):
             f"Password of {provider.user}, for sudo (not shown)", secret=True)
         sudo = "sudo -n" if passwordless else "sudo -S -p ''"
         run = run.replace("bash ", f"{sudo} bash ", 1)
-        provider.run(run, folder, options.admin, public_key, show=show, stdin=password + "\n")
+        provider.run(run, folder, options.admin, public_key, show=screen.server, stdin=password + "\n")
     else:
-        provider.run(run, folder, options.admin, public_key, show=show)
+        provider.run(run, folder, options.admin, public_key, show=screen.server)
     admin = Login(provider.folder, options.admin, provider.host, provider.port, key=Path(options.key).expanduser())
     worked, why = admin.works()
     if not worked:
@@ -555,18 +542,10 @@ def make_account(provider, options, public_key):
     return admin
 
 
-decoder = codecs.getincrementaldecoder("utf-8")("replace")
-
-
-def show(piece):
-    """Show the server's output as it arrives. A piece may end in the middle of a letter."""
-    screen.write(decoder.decode(piece).replace("\r\n", "\n"), end="")
-
-
 def download(admin, options):
     if admin.run(f"systemctl is-active {JOB} || :")[1] == "active":
         # Bash reads a script as it runs it, so do not change one that is running.
-        screen.ok("Setup is already running on the server, with the copy it has.")
+        screen.ok("Setup is already running on the server, with the copy it has.", "server")
         return
     script = r"""
 set -eu
@@ -587,7 +566,7 @@ else
 fi
 git log -1 --format='%h %s'
 """
-    screen.ok("pcprep is at " + admin.run(script, options.repository, options.branch)[1])
+    screen.ok("pcprep is at " + admin.run(script, options.repository, options.branch)[1], "server")
 
 
 def join_tailscale(admin, options, key):
@@ -620,14 +599,13 @@ sudo rm -f /run/pcprep-tailscale-key
 
     def watch(piece):
         nonlocal seen
-        show(piece)
+        screen.server(piece)
         seen += piece
         link = re.search(rb"(https?://\S*(?:tailscale\.com/a|/register)/\S+)\s", seen)
         if link and not opened and not key:
             opened.append(True)
-            screen.write("")
-            screen.warn("Approve this server in the browser window that just opened, or at the address above. Waiting.")
             webbrowser.open(link[1].decode())
+            screen.line("ask", f"Approve this server in the browser window that just opened. Waiting for that. If none did, open\n{link[1].decode()}")
 
     status = server_tailscale(admin)
     if not status or status.get("BackendState") != "Running":
@@ -648,7 +626,7 @@ sudo rm -f /run/pcprep-tailscale-key
         raise Stop(f"The server joined Tailscale as {address}, but this computer cannot reach it there ({why}).\n"
                    "Check that both are on the same Tailscale account: https://login.tailscale.com/admin/machines\n"
                    "Then run this again, or add --no-tailscale to leave ssh open to the internet.")
-    screen.ok(f"The server is on your private network as {status['Self']['DNSName'].rstrip('.') or address}.")
+    screen.ok(f"The server is on your private network as {status['Self']['DNSName'].rstrip('.') or address}.", "server")
     if finish_tailscale(status, options.name) and status["Self"].get("KeyExpiry"):
         left_to_do.append(f"Turn off key expiry for {options.name}, or it locks you out on {status['Self']['KeyExpiry'][:10]}:\n"
                           "https://login.tailscale.com/admin/machines")
@@ -657,15 +635,13 @@ sudo rm -f /run/pcprep-tailscale-key
 
 def finish_tailscale(status, name):
     """Settings in Tailscale's admin console. True if some are left for the user."""
-    class ToScreen:
-        def write(self, text):
-            screen.write(text, end="")
-
-        def flush(self):
-            pass
+    said = io.StringIO()
     try:
-        with contextlib.redirect_stdout(ToScreen()), contextlib.redirect_stderr(ToScreen()):
-            return tailscale_api.admin_settings(status, name) != 0
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            left = tailscale_api.admin_settings(status, name) != 0
+        for text in said.getvalue().splitlines():
+            screen.note(text)
+        return left
     except ValueError as error:
         screen.warn(str(error))
         return True
@@ -704,7 +680,10 @@ sudo systemctl reset-failed {JOB} 2>/dev/null || :
 sudo mkdir -p /etc/needrestart/conf.d
 echo '$nrconf{{override_rc}}{{qr(^{JOB})}} = 0;' | sudo tee /etc/needrestart/conf.d/{JOB}.conf >/dev/null
 rm -f ~/.pcprep/setup.exit
-: > ~/.pcprep/setup.log
+# One log for each run, the newest also as setup.log.
+log=setup-$(date +%Y%m%d-%H%M%S).log
+: > ~/.pcprep/$log
+ln -sfn $log ~/.pcprep/setup.log
 cat > ~/.pcprep/setup.sh <<'EOF'
 bash "$HOME/GitHubSrc/pcprep/ubuntu/prepare_new_vps.sh" >> "$HOME/.pcprep/setup.log" 2>&1 </dev/null
 echo $? > "$HOME/.pcprep/setup.exit"
@@ -730,13 +709,13 @@ done
 sleep 2
 """
     if admin.run(start, stdin=environment_file(values))[1].endswith("running"):
-        screen.note("Setup is already running on the server. Following it.")
+        screen.note("Setup is already running on the server. Following it.", "server")
     received = 0
 
     def watch(piece):
         nonlocal received
         received += len(piece)
-        show(piece)
+        screen.server(piece)
 
     failures = 0
     while True:
@@ -766,7 +745,7 @@ set -eu
 folder=$(sudo cat /run/pcprep-vps-pending)
 sudo /usr/bin/python3 "$folder/vps_access.py" confirm "$folder" "$SSH_CONNECTION"
 """
-    admin.run(script, show=show)
+    admin.run(script, show=screen.server)
 
 
 def keep_settings(admin):
@@ -775,13 +754,13 @@ def keep_settings(admin):
     confirm(admin)
     if admin.run(in_force, check=False)[0]:
         # This computer was away for more than 10 minutes, so the server undid them.
-        screen.note("The server had already restored its old settings. Hardening it again.")
-        status, _ = admin.run(f'sudo --preserve-env=SSH_CONNECTION bash "{UBUNTU}/vps_harden.sh"', check=False, show=show)
+        screen.note("The server had already restored its old settings. Hardening it again.", "server")
+        status, _ = admin.run(f'sudo --preserve-env=SSH_CONNECTION bash "{UBUNTU}/vps_harden.sh"', check=False, show=screen.server)
         if status not in (0, 2):
             raise Stop("Hardening failed. The reason is above. You can still log in as before.")
         confirm(admin)
         admin.run(in_force)
-    screen.ok("The server accepts ssh keys only, and its firewall is on.")
+    screen.ok("The server accepts ssh keys only, and its firewall is on.", "server")
 
 
 def disable_provider_login(admin, options):
@@ -819,15 +798,15 @@ fi
 """
     kept = admin.run(script, options.login)[1]
     if kept:
-        screen.warn(f"The provider's login, {options.login}, was left alone, because {kept}.")
+        screen.warn(f"The provider's login, {options.login}, was left alone, because {kept}.", "server")
         left_to_do.append(f"If {options.login} is no longer needed on the server: sudo usermod --lock --expiredate 1 {options.login}")
     else:
-        screen.ok(f"The provider's login, {options.login}, is disabled.")
+        screen.ok(f"The provider's login, {options.login}, is disabled.", "server")
         note.unlink(missing_ok=True)
 
 
 def close_public_ssh(admin, options):
-    """Over Tailscale. The server reopens ssh by itself unless a new login cancels that."""
+    """Over Tailscale. The server opens ssh again by itself unless a new login cancels that."""
     close = fr"""
 set -eu
 if sudo ufw status | grep -qE '^(22|22/tcp|OpenSSH)( \(v6\))? +(ALLOW|LIMIT)( IN)? +Anywhere'; then
@@ -836,54 +815,31 @@ if sudo ufw status | grep -qE '^(22|22/tcp|OpenSSH)( \(v6\))? +(ALLOW|LIMIT)( IN
 fi
 sudo --preserve-env=SSH_CONNECTION bash {UBUNTU}/enable_ssh.sh --disable
 """
-    admin.run(close, show=show)
+    admin.run(close, show=screen.server)
     admin.run("sudo systemctl stop pcprep-reopen-ssh.timer 2>/dev/null || :")
     if ssh_banner(options.host, options.port) == "open" and options.host != admin.host:
         status = local_tailscale() or {}
         names = tailnet_names(status) | {(n.get("DNSName") or "").rstrip(".") for n in (status.get("Peer") or {}).values()}
         if options.host not in names:
             raise Stop(f"ssh still answers at {options.host}, although the server's firewall blocks it. Check your provider's firewall.")
-    screen.ok("ssh is closed to the internet. Only your Tailscale devices can log in.")
+    screen.ok("ssh is closed to the internet. Only your Tailscale devices can log in.", "server")
 
 
 def restart(admin, private):
-    """Step 7. If Tailscale does not come back, ssh opens again after 10 minutes, for keys only."""
-    arm = fr"""
-set -eu
-units=/etc/systemd/system/pcprep-reopen-ssh
-printf '[Unit]\nDescription=Open ssh again if Tailscale did not come back\n[Service]\nType=oneshot\nExecStart=/bin/bash "%s" --enable\n' \
-    "{UBUNTU}/enable_ssh.sh" | sudo tee $units.service >/dev/null
-printf '[Unit]\nDescription=Open ssh again if Tailscale did not come back\n[Timer]\nOnBootSec=10min\n[Install]\nWantedBy=timers.target\n' |
-    sudo tee $units.timer >/dev/null
-sudo systemctl daemon-reload
-sudo systemctl enable --quiet pcprep-reopen-ssh.timer
-"""
+    """Step 7. If Tailscale does not come back, vps_ssh_guard.py opens ssh again, for keys only."""
     before = admin.run("cat /proc/sys/kernel/random/boot_id")[1]
-    if private:
-        admin.run(arm)
     admin.run("sudo systemctl reboot", check=False, timeout=30)
-    screen.note("Restarting. This takes a minute or two.")
+    screen.note("Restarting. This takes a minute or two.", "server")
     deadline = time.monotonic() + 480
     while time.monotonic() < deadline:
         time.sleep(5)
         status, text = admin.run("cat /proc/sys/kernel/random/boot_id", check=False, timeout=30)
         if status == 0 and text != before:
-            keep_private(admin)
-            screen.ok("The server restarted, and you can log in.")
+            screen.ok("The server restarted, and you can log in.", "server")
             return
-    way_back = "ssh opens to the internet again 10 minutes after the server starts, so run this again then.\n" if private else ""
+    way_back = ("If Tailscale is the problem, ssh opens to the internet about 12 minutes after the server starts. "
+                "Run this again then.\n" if private else "")
     raise Stop(f"The server has not come back after restarting. {way_back}Otherwise, look at it in your provider's web console.")
-
-
-def keep_private(admin):
-    """You can log in privately, so ssh need not open again."""
-    admin.run("""
-set -eu
-[ -e /etc/systemd/system/pcprep-reopen-ssh.timer ] || exit 0
-sudo systemctl disable --quiet --now pcprep-reopen-ssh.timer
-sudo rm -f /etc/systemd/system/pcprep-reopen-ssh.timer /etc/systemd/system/pcprep-reopen-ssh.service
-sudo systemctl daemon-reload
-""")
 
 
 def report(admin, trusted, login):
@@ -898,7 +854,7 @@ fi
 """
     admin.run(trust, trusted)
     color = "PCPREP_COLOR=1 " if screen.color else ""
-    status, _ = admin.run(f"{color}VPS_SEC_UTF8=1 bash {UBUNTU}/vps_sec_check.sh", check=False, show=show)
+    status, _ = admin.run(f"{color}VPS_SEC_UTF8=1 bash {UBUNTU}/vps_sec_check.sh", check=False, show=screen.raw)
     if status in (1, 2, 3):
         left_to_do.append({1: "Read the warnings in the security report above.",
                            2: "Look into the CRITICAL items in the security report above." +
@@ -937,10 +893,19 @@ def add_ssh_names(options, status):
     if options.accounts != "none":
         logins.update({f"{base}-{name.split('_')[-1]}": name for name in options.accounts.split()})
     key = Path(options.key).expanduser().as_posix().replace(HOME.as_posix(), "~", 1)
+    places = {alias: (user, target, port, "") for alias, user in logins.items()}
+    if status and options.host not in (target, base):
+        places[f"{base}-rescue"] = (options.admin, options.host, options.port, "# Answers only while Tailscale does not work on the server.\n")
+    rescue = re.compile(rf"(?m)^(Host {re.escape(base)}-rescue\n  HostName )(\S+)$")
+    old = rescue.search(text)
+    if status and old and old[2] != options.host:  # this name was another server's before
+        text = rescue.sub(lambda match: match[1] + options.host, text)
+        path.write_bytes(text.encode())
+        screen.ok(f"{base}-rescue in {path} now leads to {options.host}.")
     added = ""
-    for alias, user in logins.items():
+    for alias, (user, host, number, comment) in places.items():
         if alias not in known:
-            added += (f"\nHost {alias}\n  HostName {target}\n  User {user}\n" + (f"  Port {port}\n" if port != 22 else "") +
+            added += (f"\n{comment}Host {alias}\n  HostName {host}\n  User {user}\n" + (f"  Port {number}\n" if number != 22 else "") +
                       f"  IdentityFile {key}\n  IdentitiesOnly yes\n")
     if added:
         path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -949,7 +914,7 @@ def add_ssh_names(options, status):
         with path.open("a", encoding="utf-8", newline="\n") as file:
             file.write(f"\n# Added by pcprep new_vps.py\n{added.lstrip()}")
         path.chmod(0o600)
-        screen.ok(f"Added to {path}: {', '.join(a for a in logins if a not in known)}")
+        screen.ok(f"Added to {path}: {', '.join(a for a in places if a not in known)}")
     if base in known:
         # An entry of your own. It may be for another server.
         shown = subprocess.run([find_ssh(), "-F", str(path), "-G", base], capture_output=True, text=True).stdout.splitlines()
@@ -972,6 +937,7 @@ def main():
     parser.add_argument("--git-email", help="your email, for Git commits on the server")
     parser.add_argument("--no-tailscale", action="store_true", help="skip Tailscale and leave ssh open to the internet, with keys only")
     parser.add_argument("--no-restart", action="store_true", help="do not restart the server")
+    parser.add_argument("--verbose", action="store_true", help="show everything that the server prints")
     parser.add_argument("--yes", action="store_true", help="ask nothing: use the options given, saved answers and defaults")
     parser.add_argument("--repository", default=REPOSITORY, help=argparse.SUPPRESS)
     parser.add_argument("--branch", default="master", help=argparse.SUPPRESS)
@@ -990,7 +956,11 @@ def main():
         write_private(memory, json.dumps(saved, indent=2) + "\n")
 
     try:
-        screen.write(f"Setting up {options.host}. Log: {log}")
+        screen.verbose = options.verbose
+        screen.write(screen.paint("1", f"Setting up {options.host}"))
+        screen.write(f"Log: {log}")
+        for text in re.findall(r"(?m)^  \d\. .*$", __doc__):
+            screen.write(screen.paint("2", text))
         screen.title("Questions")
         questions_before_login(options, saved)
         public_key = prepare_key(Path(options.key).expanduser())
@@ -1000,8 +970,17 @@ def main():
         joined = bool(admin and (server_tailscale(admin) or {}).get("BackendState") == "Running")
         answers = questions_after_login(options, saved, joined)
         remember()
-        if not options.yes and not yes("That is all. The server restarts once, near the end. Start?"):
-            raise Stop("Nothing was set up.")
+        used = apps_on(admin or provider)
+        if used:
+            # Setting up a live server again is fine, but restarting it is for its owner to time.
+            screen.warn(f"This server already runs {', '.join(used)}. Packages will be upgraded, but it will not be restarted.", "server")
+            options.no_restart = True
+        if not options.yes:
+            screen.write()
+            screen.write(f"  On this computer: add {options.name or 'vps'} to ~/.ssh/config." if not used else "  On this computer: nothing new.")
+            screen.write(f"  On the server: the eight steps above" + (", with one restart near the end." if not options.no_restart else "."))
+            if not yes("That is all. Start?", default=not used):
+                raise Stop("Nothing was set up.")
 
         screen.title("1/8  Make your account")
         if admin:
@@ -1011,7 +990,7 @@ def main():
             screen.ok(f"You can log in as {admin} with your key.")
         if answers["console"]:
             admin.run("sudo chpasswd", stdin=f"{options.admin}:{answers['console']}\n")
-            screen.ok(f"Set the password of {options.admin}, for the provider's console and Cockpit.")
+            screen.ok(f"Set the password of {options.admin}, for the provider's console and Cockpit.", "server")
 
         screen.title("2/8  Download pcprep")
         download(admin, options)
@@ -1024,9 +1003,8 @@ def main():
             admin, status = join_tailscale(admin, options, answers["tailscale_key"])
             saved["tailscale_ip"] = admin.host
             remember()
-            keep_private(admin)
 
-        screen.title("4/8  Set up the server (the long step; no questions)")
+        screen.title("4/8  Set up the server (about 30 minutes)")
         if admin.run(f"systemctl is-active {JOB} || :")[1] != "active":
             confirm(admin)  # what an interrupted run left
         set_up(admin, options, answers)
@@ -1059,25 +1037,48 @@ def main():
             left_to_do.append(f"Set a password for the provider's web console, your last way in if ssh ever fails: sudo passwd {options.admin}")
         name = add_ssh_names(options, status)
     except Stop as stop:
-        screen.write("\n" + screen.paint("1;31", "Stopped: ") + str(stop) + f"\n\nLog: {log}")
-        return 1
+        return failed(str(stop), log)
     except KeyboardInterrupt:
-        screen.write(f"\nStopped. Run the same command to continue. Anything already running on the server carries on.\nLog: {log}")
-        return 130
+        return failed("You stopped it. Anything already running on the server carries on.", log, 130)
+    except Exception as error:  # noqa: BLE001 - whatever it is, say how to go on
+        screen.record(traceback.format_exc())
+        return failed(f"A mistake in this script, or something unforeseen: {type(error).__name__}: {error}\nThe log has the details.", log)
     finally:
         for name_ in ("askpass.cmd", "askpass.sh"):
             (folder / name_).unlink(missing_ok=True)
 
-    screen.title("Done")
-    screen.write(f"Log in:  ssh {name}")
+    screen.title(f"Done in {clock(time.monotonic() - screen.started)} minutes")
+    screen.summary()
+    screen.write(f"\nLog in:          {screen.paint('1', f'ssh {name}')}")
+    if not options.no_tailscale:
+        screen.write(f"If it fails:     turn on Tailscale on this computer. If Tailscale fails on the server, ssh {name.split()[-1]}-rescue works 10 minutes later."
+                     if " " not in name else "If it fails:     turn on Tailscale on this computer.")
+    deploy = next((a for a in options.accounts.split() if a.endswith("deploy")), None)
+    screen.write(f"Host websites:   vpsman setup --server {name}-deploy" if deploy and " " not in name else "Host websites:   vpsman setup")
+    screen.write("                 (https://github.com/sytelus/vpsman)")
     if os.environ.get("TS_API_TOKEN"):
         left_to_do.append("Revoke the Tailscale API token you made: https://login.tailscale.com/admin/settings/keys")
-    if left_to_do:
-        screen.write("\nLeft for you:")
-        for number, item in enumerate(left_to_do, 1):
-            screen.write(f"  {number}. " + item.replace("\n", "\n     "))
-    screen.write(f"\nLog: {log}")
+    for item in left_to_do:
+        screen.line("todo", item, "you")
+    where_logs(log)
     return 0
+
+
+def failed(why, log, code=1):
+    screen.rest()
+    if screen.steps:
+        screen.summary(failed=True)
+    screen.write()
+    screen.line("fail", why)
+    screen.write("\nTo continue, run the same command again:")
+    screen.write("  " + (subprocess.list2cmdline if os.name == "nt" else shlex.join)(["python" if os.name == "nt" else "python3", *sys.argv]))
+    where_logs(log)
+    return code
+
+
+def where_logs(log):
+    screen.write(screen.paint("2", f"\nLogs, here:          {log}"))
+    screen.write(screen.paint("2", "Logs, on the server: ~/.pcprep/ (setup), /var/log/vps_setup_backup_*.log (hardening), journalctl -u pcprep-ssh-guard"))
 
 
 if __name__ == "__main__":

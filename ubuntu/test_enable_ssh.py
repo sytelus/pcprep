@@ -28,7 +28,13 @@ class FirewallCLI(unittest.TestCase):
         self.env = {"PATH": tmp.name, "HOME": tmp.name, "FIXTURE": tmp.name}
         for name in ("bash", "cat", "awk", "python3", "dirname"):
             (self.root / name).symlink_to(shutil.which(name))
-        self.stub("sudo", 'case "$1" in ufw|iptables|ip6tables) exec "$@" ;; *) exit 92 ;; esac')
+        # The guard itself has its own tests. Here it only works, or does not.
+        self.stub("sudo", 'case "$1 $2" in "python3 "*vps_ssh_guard.py) exit "${GUARD:-0}" ;; "ufw "*|"iptables "*|"ip6tables "*|"tee "*|"rm "*|"test "*) '
+                          'exec "$@" ;; *) exit 92 ;; esac')
+        self.stub("systemctl", 'exit 0')
+        for name in ("tee", "rm", "test"):
+            (self.root / name).symlink_to(shutil.which(name))
+        self.env["PCPREP_REOPEN_FILE"] = str(self.root / "reopen")
         self.stub("iptables", 'test "$*" = "-S INPUT" || exit 91\ncat "$FIXTURE/filter4"')
         self.stub("nft", """test "$*" = "-j list ruleset" || exit 91
 echo '{"nftables":[]}'""")
@@ -278,6 +284,34 @@ esac""")
         self.env["FAIL_ON"] = "allow 41641/udp comment Tailscale direct connections"
         self.assertIn("exit 37", self.invoke("--disable", code=37))
         self.assertNotIn("delete allow 22/tcp", self.writes)
+
+    def test_disable_opens_again_unless_the_login_came_over_tailscale(self):
+        deadline = self.root / "reopen"
+        for connection, armed in (("", True), ("203.0.113.5 5000 192.0.2.1 22", True), (f"100.64.0.2 5000 {TAIL_IP} 22", False)):
+            with self.subTest(connection=connection):
+                self.env["SSH_CONNECTION"] = connection
+                self.reports(active(PUBLIC4), active(PUBLIC4, TAIL4), active(TAIL4))
+                out = self.invoke("--disable")
+                self.assertEqual(deadline.exists(), armed)  # the last one also cancels what the first ones armed
+                self.assertEqual("opens to the internet again" in out, armed)
+                self.assertIn("delete allow 22/tcp", self.writes)
+        self.assertFalse(deadline.exists())
+        # Nothing to close, so nothing to prove. And a login over Tailscale is always proof.
+        self.env["SSH_CONNECTION"] = ""
+        self.reports(active(TAIL4))
+        self.invoke("--disable")
+        self.assertFalse(deadline.exists())
+        deadline.write_text("1")
+        self.env["SSH_CONNECTION"] = f"100.64.0.2 5000 {TAIL_IP} 22"
+        self.reports(active(TAIL4))
+        self.invoke("--disable")
+        self.assertFalse(deadline.exists())
+
+    def test_disable_never_closes_without_a_working_guard(self):
+        self.env["GUARD"] = "1"
+        self.reports(active(PUBLIC4), active(PUBLIC4, TAIL4), active(TAIL4))
+        self.assertIn("Keeping SSH open", self.invoke("--disable", code=1))
+        self.assertEqual(self.writes, [])
 
     def test_disable_removes_other_ways_to_open_ssh_to_anyone(self):
         (self.root / "added").write_text("Added user rules:\nufw limit OpenSSH comment 'image default'\nufw allow 22\n"

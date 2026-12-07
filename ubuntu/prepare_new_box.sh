@@ -482,6 +482,7 @@ if [ "$IS_WSL" = "1" ]; then
     copy_windows_ssh_keys
 fi
 
+heading "Shell, editor and agent settings (cp_dotfiles.sh)"
 bash cp_dotfiles.sh
 if [ "$IS_WSL" = "1" ]; then
     bash ssh_perms.sh
@@ -492,11 +493,16 @@ if ! command -v git >/dev/null 2>&1 && [ "$NO_NET" = "0" ]; then
     sudo apt-get update
     sudo apt-get install -y --no-install-recommends git
 fi
+heading "Git settings (gitconfig.sh)"
 bash gitconfig.sh
+heading "Core packages and Node.js (min_system.sh)"
 bash min_system.sh
+heading "Tailscale (install_tailscale.sh)"
 bash install_tailscale.sh --boot "$START_TAILSCALE_AT_BOOT"
+heading "mise, for other language versions (install_mise.sh)"
 bash install_mise.sh
 if bool_is_true "$INSTALL_SERVER_PACKAGES"; then
+    heading "cloudflared, Caddy, Cockpit and other server tools (install_server_tools.sh)"
     bash install_server_tools.sh
 else
     echo "Skipping cloudflared, Caddy, Cockpit and etckeeper (INSTALL_SERVER_PACKAGES=$INSTALL_SERVER_PACKAGES)."
@@ -529,8 +535,10 @@ else
 fi
 
 #bash install_fzf.sh
+heading "Everyday command-line tools (extra_install.sh)"
 bash extra_install.sh
 
+heading "Check that automatic updates work (verify_security_updates.py)"
 if [[ $NO_NET != 0 ]]; then
     echo "Offline setup: Ubuntu, Tailscale and vendor-repository automatic updates were not verified. Rerun online to check them."
 elif [[ ! -d /run/systemd/system ]]; then
@@ -540,6 +548,7 @@ else
         --app-policy "$SCRIPT_DIR/53pcprep-app-updates"
 fi
 
+heading "Miniconda (install_miniconda.sh)"
 bash install_miniconda.sh
 
 if [ "$NO_NET" = "0" ]; then
@@ -560,6 +569,7 @@ if [ "$NO_NET" = "0" ]; then
 
     PYTHON="$HOME/miniconda3/bin/python" bash install_dl_frameworks.sh
 
+    heading "Claude Code and Codex"
     # install Claude Code
     curl -fsSL https://claude.ai/install.sh | bash
 

@@ -57,6 +57,11 @@ If that is what you want: sudo bash $0 --replace"
     fi
 fi
 
+if [[ -d /etc/vpsman && $replace == 0 ]]; then
+    die "vpsman looks after this server's tunnel. On your own computer, run: vpsman setup
+To do it here all the same: sudo bash $0 --replace"
+fi
+
 echo "Encrypting the token into $STORED."
 install -d -m 0700 "${STORED%/*}"
 systemd-creds encrypt --with-key=host --name="$NAME" - "$STORED.new" <<< "$token"

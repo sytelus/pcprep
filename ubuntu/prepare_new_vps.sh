@@ -81,12 +81,14 @@ fi
 # separately checks the selected admin's effective SSH key before changing access.
 users_status=0
 if [[ -n $accounts ]]; then
+    heading "Accounts: $accounts (add_vps_users.sh)"
     # shellcheck disable=SC2086 # One argument per account name.
     sudo bash -- "$script_dir/add_vps_users.sh" $accounts || users_status=$?
 fi
 (( users_status == 0 || users_status == 2 )) || exit "$users_status"
 
 # Swap can help during package installation. Local storage setup also works offline.
+heading "Swap and logs (vps_storage.py)"
 echo "Checking RAM, free disk space, existing swap, and the persistent journal before package setup."
 sudo python3 -B -u "$script_dir/vps_storage.py" || {
     storage_status=$?
@@ -115,13 +117,14 @@ if [[ $NO_NET != 0 ]]; then
 fi
 
 # A provider image is often weeks behind. Upgrade all packages once, keeping local configuration.
-echo "Upgrading the installed packages."
+heading "Upgrade every package"
 sudo apt-get --error-on=any update
 sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y \
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 
 # ---- Hardening
-echo "Running VPS hardening with sudo. Keep this session open."
+heading "Hardening (vps_harden.sh)"
+echo "Keep this session open."
 if [[ $guided == 1 ]]; then echo "new_vps.py does the steps that hardening asks for, and checks exposure again at the end."; fi
 # Forward the hardener's supported options through sudo. Sudo sets SUDO_USER to the invoking admin.
 hardening_env=SSH_CONNECTION,SSH_ALLOWED_USER,SSH_ACCESS_MODE,SSH_PORT,AUTO_REBOOT,AUTO_REBOOT_TIME,RECIDIVE,VPS_KEEP_UNITS,AGENT_USERS,TUNNEL_HOSTNAME,NO_COLOR
@@ -142,7 +145,7 @@ fi
 # ---- GitHub, optional
 git_status=0
 if [[ -n $github_token ]]; then
-    echo "Setting up GitHub access for $(id -un)."
+    heading "GitHub access for $(id -un) (vps_setup_git.sh)"
     VPS_GITHUB_TOKEN=$github_token bash -- "$script_dir/vps_setup_git.sh" || git_status=$?
     if (( git_status )); then
         printf 'GitHub setup failed (exit %d). The server itself is ready. To retry: bash %q\n' "$git_status" "$script_dir/vps_setup_git.sh" >&2
@@ -161,7 +164,7 @@ fi
 # ---- Security report
 # The report elevates itself and preserves the invoking user's SSH and trust settings.
 report_status=0
-echo "Running the read-only VPS security report."
+heading "Security report (vps_sec_check.sh)"
 bash -- "$script_dir/vps_sec_check.sh" || report_status=$?
 case $report_status in
     0) echo "Security report finished with no findings." ;;
@@ -173,6 +176,7 @@ case $report_status in
 esac
 
 # ---- What is left
+heading "Finished"
 printf 'VPS setup stages finished. Storage checked, hardening exit %d, security report exit %d, GitHub exit %d.\n' \
     "$harden_status" "$report_status" "$git_status"
 if [[ -e /run/pcprep-vps-pending ]]; then
@@ -201,6 +205,8 @@ if [[ $START_TAILSCALE_AT_BOOT != 0 ]]; then
         printf '       sudo bash %q --disable\n       bash %q --only access\n' "$script_dir/enable_ssh.sh" "$script_dir/vps_sec_check.sh"
     fi
 fi
+echo
+echo "Next, to host websites on this server, run vpsman on your own computer: https://github.com/sytelus/vpsman"
 # Retain findings in the exit status.
 if (( harden_status == 2 || git_status )); then exit 2; fi
 exit "$report_status"

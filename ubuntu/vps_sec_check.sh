@@ -66,7 +66,7 @@
 #   ubuntu-distro-info, column.
 #
 # SEE ALSO
-#   ubuntu/vps_secure.md - what each hardening item means and how to fix it.
+#   docs/VPS.md - what hardening does, and how to get back in.
 #   ubuntu/verify_security_updates.py - deeper test of automatic updates.
 #
 # TEST HOOKS (used by test_vps_sec_check.py; not needed normally)
@@ -675,7 +675,7 @@ unit_known() {
             return 1 ;;
         vpsman-*) [[ $first == '# Written by vpsman'* ]] ;;
         cloudflared.service) [[ $first == *'Written by vpsman.' || $first == *'Written by pcprep vps_tunnel.sh.' ]] ;;
-        var-lib-pcprep-swapfile.swap) [[ $first == '# Managed by pcprep '* ]] ;;
+        var-lib-pcprep-swapfile.swap|pcprep-ssh-guard.*) [[ $first == '# Managed by pcprep '* ]] ;;
         *) return 1 ;;
     esac
 }
@@ -944,10 +944,10 @@ check_integrity() {
 }
 
 check_audit() {
-    if ! have aureport; then warn "auditd is not installed — there is no record of who changed sudoers, SSH or account files (vps_secure.md section 6)"; return 0; fi
+    if ! have aureport; then warn "auditd is not installed — there is no record of who changed sudoers, SSH or account files (fix: sudo bash ubuntu/vps_harden.sh)"; return 0; fi
     systemctl is-active --quiet auditd || warn "auditd is installed but not running"
     local rules; rules=$(auditctl -l 2>/dev/null | grep -vc '^No rules')
-    ((rules > 0)) || warn "auditd has no watch rules loaded (see vps_secure.md section 6)"
+    ((rules > 0)) || warn "auditd has no watch rules loaded (fix: sudo bash ubuntu/vps_harden.sh)"
     local start; start=$(date -d "$SINCE" '+%m/%d/%y %H:%M:%S')
     local out
     out=$(LC_ALL=C aureport -k -i --start $start 2>"$WORK/aur.err")
@@ -1068,7 +1068,11 @@ check_access() {
     local p
     case $public in
         any)
-            ok "SSH (port $ports) is open to the internet, so access does not depend on Tailscale"
+            if grep -qs '"open": true' /run/pcprep-ssh-guard.json; then
+                crit "Tailscale does not work, so the guard opened SSH to the internet, for keys only: journalctl -u pcprep-ssh-guard"
+            else
+                ok "SSH (port $ports) is open to the internet, so access does not depend on Tailscale"
+            fi
             ((ts)) && ((${#problems[@]})) && info "Tailscale would not be a working fallback: $(IFS=';'; echo "${problems[*]}")"
             ;;
         restricted)
@@ -1081,6 +1085,10 @@ check_access() {
             else
                 ok "SSH is closed to the internet and reachable over Tailscale ($ip4), which starts at boot, keeps its login and is allowed through the firewall"
             fi
+            local guard=${VPS_SEC_GUARD_STATE:-/run/pcprep-ssh-guard.json}
+            if systemctl is-active --quiet pcprep-ssh-guard.timer 2>/dev/null && [[ -n $(find "$guard" -mmin -15 2>/dev/null) ]] &&
+                ! grep -q '"risk"' "$guard"; then ok "if Tailscale ever fails, SSH opens to the internet by itself, for keys only"
+            else warn "nothing would open SSH to the internet again if Tailscale ever fails, which would lock you out (see: sudo python3 ubuntu/vps_ssh_guard.py status)"; fi
             ;;
         *)
             info "could not tell whether SSH is reachable from the internet (ufw: $ufw); the provider's own firewall is not visible from here"
@@ -1135,7 +1143,7 @@ check_access() {
     done < <(df -P / /var /home /tmp 2>/dev/null | awk 'NR > 1 { print $5, $6 }' | sort -u)
     # Last resort when SSH fails: the provider console, which needs a password.
     if ! getent shadow 2>/dev/null | awk -F: -v l="$(login_users | tr '\n' ' ')" 'BEGIN { split(l, a, " "); for (i in a) u[a[i]] = 1 } ($1 in u) && $2 !~ /^[!*]/ && $2 != "" { found = 1 } END { exit !found }'; then
-        info "no account has a password, so the provider's browser console cannot log you in; your fallback is the provider's rescue mode (vps_secure.md section 8.5)"
+        info "no account has a password, so the provider's browser console cannot log you in; your fallback is the provider's rescue mode (docs/VPS.md)"
     fi
 }
 
@@ -1269,11 +1277,11 @@ check_sshcfg() {
     [[ $(v hostbasedauthentication) == yes ]] && warn "HostbasedAuthentication yes — trust is delegated to other hosts"
     [[ $(v permituserenvironment) == yes ]] && warn "PermitUserEnvironment yes — users can set LD_PRELOAD-style variables at login"
     [[ $(v strictmodes) == no ]] && warn "StrictModes no — sshd accepts key files with unsafe permissions"
-    [[ $(v x11forwarding) == yes ]] && warn "X11Forwarding yes — not needed on a server (vps_secure.md section 1)"
+    [[ $(v x11forwarding) == yes ]] && warn "X11Forwarding yes — not needed on a server (fix: sudo bash ubuntu/vps_harden.sh)"
     [[ $(v permittunnel) != no ]] && warn "PermitTunnel $(v permittunnel) — SSH can create VPN tunnels into this network"
     [[ $(v gatewayports) != no ]] && warn "GatewayPorts $(v gatewayports) — forwarded ports can be exposed to the internet"
     local tcp; tcp=$(v allowtcpforwarding)
-    [[ $tcp != no ]] && info "AllowTcpForwarding $tcp — a key holder can pivot through this server (needed for VS Code Remote; see vps_secure.md section 2)"
+    [[ $tcp != no ]] && info "AllowTcpForwarding $tcp — a key holder can pivot through this server (needed for VS Code Remote)"
     (( $(v maxauthtries) > 4 )) && warn "MaxAuthTries $(v maxauthtries) — 3 is enough"
     local au ag; au=$(awk '$1 == "allowusers" { printf "%s ", $2 }' <<< "$cfg"); ag=$(awk '$1 == "allowgroups" { printf "%s ", $2 }' <<< "$cfg")
     if [[ -z $au && -z $ag ]]; then warn "no AllowUsers/AllowGroups — every account with a key and shell can log in"
@@ -1380,7 +1388,7 @@ check_firewall() {
             local open
             open=$(awk '/ALLOW IN|LIMIT IN/ && !/ on / && /Anywhere/' <<< "$st" | awk '{ print $1 }' | sort -u | tr '\n' ' ')
             [[ -n $open ]] && info "open to the whole internet: $open"
-            [[ $public == any ]] && info "SSH is reachable from the internet; consider Tailscale-only SSH (vps_secure.md section 8)"
+            [[ $public == any ]] && info "SSH is reachable from the internet; consider Tailscale-only SSH (sudo bash ubuntu/enable_ssh.sh --disable)"
             [[ $(awk -F= '/^IPV6=/{ print $2 }' /etc/default/ufw 2>/dev/null) == yes ]] || { ip -6 addr show scope global 2>/dev/null | grep -q inet6 && crit "ufw IPv6 filtering is off but the server has a public IPv6 address"; }
             detail "ufw rules:" "$(sed -n '/^To/,$p' <<< "$st" | sed 's/^/  /')"
             ;;
@@ -1420,7 +1428,7 @@ check_kernel() {
         if [[ $op == '=' && $have_v != "$want" ]] || [[ $op == '>=' && $have_v -lt $want ]]; then weak+=("$key=$have_v (want $op $want)"); fi
     done
     if [[ $fwd == 0 && $(sysctl -n net.ipv4.conf.all.send_redirects 2>/dev/null) != 0 ]]; then weak+=("net.ipv4.conf.all.send_redirects=1 (want 0)"); fi
-    if ((${#weak[@]})); then warn "$(plural ${#weak[@]} 'kernel setting') weaker than recommended (vps_secure.md section 5): ${weak[*]}"
+    if ((${#weak[@]})); then warn "$(plural ${#weak[@]} 'kernel setting') weaker than recommended (fix: sudo bash ubuntu/vps_harden.sh): ${weak[*]}"
     else ok "network and kernel hardening sysctls are set"; fi
     [[ $fwd == 1 ]] && info "IP forwarding is on (expected only with Docker or a Tailscale subnet router/exit node)"
     if [[ $(cat /sys/module/apparmor/parameters/enabled 2>/dev/null) == Y ]]; then

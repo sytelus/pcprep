@@ -10,6 +10,9 @@ export INSTALL_WORKSTATION_PACKAGES=${INSTALL_WORKSTATION_PACKAGES:-1}
 # prepare_new_vps.sh sets this to 1.
 export INSTALL_SERVER_PACKAGES=${INSTALL_SERVER_PACKAGES:-0}
 
+# A heading, which says what is about to happen and which script does it.
+heading() { printf '\n==> %s\n' "$*"; }
+
 bool_is_true() {
     case "${1:-0}" in
         1|y|Y|yes|YES|true|TRUE|on|ON) return 0 ;;

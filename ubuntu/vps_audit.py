@@ -188,10 +188,27 @@ def local_ingress(status, tail_ips):
     return bool(reasons)
 
 
+def blocked_by_ufw(protocol, port):
+    """Whether UFW certainly keeps the internet from this port."""
+    if not shutil.which("ufw"):
+        return False
+    status = subprocess.run(["ufw", "status", "verbose"], capture_output=True, text=True).stdout
+    if "Status: active" not in status or not re.search(r"^Default: (deny|reject) \(incoming\)", status, re.M):
+        return False
+    for line in status.splitlines():
+        rule = re.match(r"(.+?)\s+(?:ALLOW|LIMIT) IN\s", line)
+        if not rule or re.search(r" on (tailscale0|lo)\b", rule[1]):
+            continue
+        target = re.fullmatch(r"(?:\S+ )?(\d+)(?:/(tcp|udp))?(?: \(v6\))?", rule[1].strip())
+        if not target or (target[1] == port and target[2] in (None, protocol)):
+            return False  # it allows this port, or might
+    return True
+
+
 def report(native_ssh=False):
     problems = 0
     ssh = set() if native_ssh else ssh_ports()
-    tail_ips = set()
+    tail_ips, seen = set(), set()
     if Path("/sys/class/net/tailscale0").exists():
         interfaces = json.loads(subprocess.check_output(["ip", "-j", "addr", "show", "dev", "tailscale0"], text=True))
         tail_ips = {a["local"] for interface in interfaces for a in interface["addr_info"]}
@@ -201,8 +218,15 @@ def report(native_ssh=False):
         if not public_bind(row.split()[4], tail_ips):
             continue
         kind = classify(row, ssh)
+        protocol, port = row.split()[0], row.split()[4].rsplit(":", 1)[-1]
         if kind in ("ssh", "dhcp"):
             print(" ", row, flush=True)
+        elif protocol == "udp" and '"tailscaled"' in row:
+            if "tailscale" not in seen:
+                print(f"  udp {port}: Tailscale's own encrypted traffic", flush=True)
+            seen.add("tailscale")
+        elif blocked_by_ufw(protocol, port):
+            print(f"  {protocol} {port}: the firewall blocks it from the internet", flush=True)
         elif kind == "critical":
             problems += 1
             critical(f"TCP listener bound outside loopback and tailscale0; review its binding and firewall rules:\n  {row}")

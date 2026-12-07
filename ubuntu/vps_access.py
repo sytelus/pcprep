@@ -8,7 +8,7 @@ new OpenSSH login as the selected admin, run the confirm command printed by
 stage, using the recovery copy of this helper in /root/vps_setup_backup_*.
 A run with no staged access changes needs no timer. Confirmation or a verified
 rerun can disable the eligible ubuntu account. Earlier host phases have their own
-backups and are outside this transaction. See docs/UBUNTU.md for access modes.
+backups and are outside this transaction. See docs/VPS.md for access modes.
 """
 import argparse
 from datetime import date, timedelta
@@ -30,6 +30,7 @@ SSH = Path("/etc/ssh/sshd_config")
 DROP = SSH.parent / "sshd_config.d/00-00-pcprep.conf"
 USERS = DROP.with_name("00-pcprep-users.conf")
 PENDING = Path("/run/pcprep-vps-pending")
+UNCONFIRMED = Path("/var/lib/pcprep/access-unconfirmed")  # the same across a restart, for vps_ssh_guard.py
 UFW = [Path("/etc/default/ufw"), Path("/etc/ufw/ufw.conf"),
        Path("/etc/ufw/user.rules"), Path("/etc/ufw/user6.rules")]
 TAG = "pcprep SSH"
@@ -490,8 +491,12 @@ def validate(ports, user, target, others=()):
 
 
 def finish(state):
-    run("systemctl", "stop", state["unit"] + ".timer")
+    try:
+        run("systemctl", "stop", state["unit"] + ".timer")
+    except subprocess.CalledProcessError:
+        pass  # after a restart there is no timer left
     PENDING.unlink()
+    UNCONFIRMED.unlink(missing_ok=True)
 
 
 def access_result(folder, message):
@@ -715,6 +720,8 @@ def stage(folder, admin):
     run("systemd-run", "--unit=" + state["unit"], "--on-active=10min",
         "--timer-property=AccuracySec=1s", "/usr/bin/python3", str(helper), "rollback", str(folder))
     write(PENDING, str(folder))
+    UNCONFIRMED.parent.mkdir(parents=True, exist_ok=True)
+    write(UNCONFIRMED, str(folder))
     print("Ten-minute access rollback armed. Applying and checking the staged configuration.", flush=True)
     try:
         for path, data in changes.items():

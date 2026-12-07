@@ -14,6 +14,13 @@ import vps_audit as audit
 
 
 class AccessTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        marker = patch.object(access, "UNCONFIRMED", Path(temp.name) / "pcprep/unconfirmed")
+        marker.start()
+        self.addCleanup(marker.stop)
+
     def test_policy_validates_every_directive_and_detects_admin_and_root_overrides(self):
         expected = access.POLICY.partition("\n")[2].lower()
         global_config = "port 22\nallowusers admin\n" + expected

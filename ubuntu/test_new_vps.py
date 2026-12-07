@@ -117,7 +117,8 @@ class NewVps(unittest.TestCase):
                 run.return_value.stdout = "hostname vps.tail1.ts.net\n"
                 self.assertEqual(new_vps.add_ssh_names(self.options(), status), "vps")
         text = config.read_text()
-        self.assertEqual(re.findall(r"(?m)^Host (\S+)", text), ["vps-agent", "vps"])
+        self.assertEqual(re.findall(r"(?m)^Host (\S+)", text), ["vps-agent", "vps", "vps-rescue"])
+        self.assertIn("Host vps-rescue\n  HostName 203.0.113.10\n  User ada\n", text)
         self.assertIn("HostName vps.tail1.ts.net\n  User ada\n  IdentityFile ~/key", text)
         with mock.patch.object(new_vps.subprocess, "run") as run:
             run.return_value.stdout = "hostname old.example.com\n"

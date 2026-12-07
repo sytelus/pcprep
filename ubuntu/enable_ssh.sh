@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Manage UFW's TCP/22 rule for a VPS with OpenSSH and Tailscale. See vps_secure.md section 8.
+# Manage UFW's TCP/22 rule for a VPS with OpenSSH and Tailscale. See docs/VPS.md.
 set -euo pipefail
 export LC_ALL=C
 name=${0##*/}
-ufw_cmd=(ufw)
-if (( EUID != 0 )); then ufw_cmd=(sudo ufw); fi
+as_root=()
+if (( EUID != 0 )); then as_root=(sudo); fi
+ufw_cmd=("${as_root[@]}" ufw)
+script=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}
 tail_ips=()
 ssh_port=22
 
@@ -17,6 +19,9 @@ Usage: $name [--enable | --disable | --status | --help]
   --enable   Add the unrestricted UFW allow rule for TCP/22 (also the default).
   --disable  Allow TCP/22 on tailscale0 and UDP/41641, then remove the rules
              that let anyone reach TCP/22. Additional SSH rules are reported.
+             Turns on the guard that opens SSH again if Tailscale ever fails
+             (vps_ssh_guard.py). Unless you logged in over Tailscale, SSH also
+             opens again in 10 minutes if you do not confirm that it works.
   --status   Show UFW policy, local TCP/22 listeners, Tailscale and this session.
   --check-tailscale  Read-only check of UFW policy, Tailscale and a listener on PORT.
              An optional address must be a usable local Tailscale destination.
@@ -304,6 +309,38 @@ verify_tailnet_rule() {
     return 1
 }
 
+# Before SSH closes to the internet, make sure that it opens again if Tailscale ever fails.
+ensure_guard() {
+    local guard=("${as_root[@]}" python3 "${script%/*}/vps_ssh_guard.py")
+    if ! systemctl is-active --quiet pcprep-ssh-guard.timer; then "${guard[@]}" install; fi
+    "${guard[@]}" status || {
+        echo 'Error: the guard that opens SSH again if Tailscale fails does not work, as shown above. Keeping SSH open.' >&2
+        return 1
+    }
+}
+
+# Closing SSH is safe from a login that came over Tailscale. From any other, nothing shows
+# that your computer can reach this server over Tailscale, so let it open again by itself.
+came_over_tailscale() {
+    local connection=${SSH_CONNECTION:-} destination
+    if [[ -z $connection && $EUID == 0 ]]; then
+        connection=$(python3 "${script%/*}/vps_access.py" login-connection) || connection=
+    fi
+    read -r _ _ destination _ <<< "$connection"
+    [[ -n $destination && " ${tail_ips[*]} " == *" $destination "* ]]
+}
+
+reopen_file=${PCPREP_REOPEN_FILE:-/var/lib/pcprep/reopen-ssh-at}
+
+warn_unproven() {
+    cat <<EOF
+
+THIS LOGIN DID NOT COME OVER TAILSCALE, so SSH opens to the internet again in about 10 minutes.
+To keep it closed, log in again over Tailscale (ssh you@<this server's Tailscale name>) and repeat this:
+  sudo bash $script --disable
+EOF
+}
+
 do_disable() {
     local required_families addr rules rule action target
     local -a ssh_ips
@@ -327,6 +364,12 @@ do_disable() {
             echo 'Error: no TCP/22 listener confirmed for a local Tailscale address. Keeping the public rule.' >&2
             return 1
         fi
+    fi
+    ensure_guard
+    if came_over_tailscale; then
+        "${as_root[@]}" rm -f -- "$reopen_file"
+    elif [[ -n $public_families$other_allows ]]; then
+        printf '%s\n' "$(( EPOCHSECONDS + 600 ))" | "${as_root[@]}" tee "$reopen_file" >/dev/null
     fi
     run_ufw allow in on tailscale0 to any port 22 proto tcp comment 'SSH via Tailscale'
     run_ufw allow 41641/udp comment 'Tailscale direct connections'
@@ -362,6 +405,7 @@ do_disable() {
     fi
     echo 'UFW lists the tailscale0 SSH allow rule and a restrictive incoming default.'
     reachability_note
+    if ! came_over_tailscale && "${as_root[@]}" test -e "$reopen_file"; then warn_unproven; fi
 }
 
 tailnet_ssh_server() {

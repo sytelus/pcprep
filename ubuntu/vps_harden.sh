@@ -2,7 +2,7 @@
 # Harden a prepared Ubuntu 24.04/26.04 VPS. Keep your existing SSH session open.
 # From your admin login: sudo bash ubuntu/vps_harden.sh
 # The default inspects this host before choosing Tailscale or direct SSH.
-# Account selection, options, recovery and guide conflicts are in docs/UBUNTU.md.
+# Account selection, options and recovery are in docs/VPS.md.
 
 print_plan() {
     cat <<'PLAN'
@@ -30,6 +30,7 @@ System changes made as needed
 - Include the admin, users with individual SSH rules and review-only cloud logins in a new SSH allowlist.
 - In direct mode, enable UFW if needed and restrict unmatched incoming connections.
 - In direct mode, add an SSH rule on a fresh firewall or migrate it to the requested SSH_PORT.
+- Open SSH to the internet by itself, for keys only, if it is closed there and Tailscale fails for 10 minutes.
 - Set a 10-minute rollback timer for access changes until a new admin login confirms them.
 - Disable the eligible ubuntu login after verifying OpenSSH access and retain its home directory.
 PLAN
@@ -300,6 +301,26 @@ begin "Schedule and run package checksum verification"
 host_phase integrity
 done_phase
 
+begin "Install the guard against being locked out"
+/usr/bin/python3 -B "$script_dir/vps_ssh_guard.py" install
+done_phase
+
+# Run last: package checks must not consume the ten-minute confirmation window.
+begin "Verify or stage access in $selected mode"
+if [[ $backend == native ]]; then
+    current=$(access select-mode "$port")
+    [[ $current == "$(<"$backup/access-selection")" ]] || die "Access changed since preflight. Inspect the new findings."
+    echo 'Verified native Tailscale SSH. Kept OpenSSH, UFW and provider logins as configured.' | tee "$backup/access-result.txt"
+    if [[ $selected == direct ]]; then findings+=("Review the public exposure listed above. Administration uses native Tailscale SSH."); fi
+else
+    access stage "$backup" "$admin"
+fi
+if ! host_phase verify-sysctl; then
+    if [[ -e /run/pcprep-vps-pending ]]; then access rollback "$backup"; fi
+    die "Kernel settings changed during firewall activation. Review the reported control."
+fi
+done_phase
+# With the firewall on, so that what it blocks does not count.
 begin "Report network exposure and failed systemd units"
 report_args=(report)
 if [[ $backend == native ]]; then report_args+=(--native-ssh); fi
@@ -319,22 +340,12 @@ else
 fi
 done_phase
 
-# Run last: package checks must not consume the ten-minute confirmation window.
-begin "Verify or stage access in $selected mode"
-if [[ $backend == native ]]; then
-    current=$(access select-mode "$port")
-    [[ $current == "$(<"$backup/access-selection")" ]] || die "Access changed since preflight. Inspect the new findings."
-    echo 'Verified native Tailscale SSH. Kept OpenSSH, UFW and provider logins as configured.' | tee "$backup/access-result.txt"
-    if [[ $selected == direct ]]; then findings+=("Review the public exposure listed above. Administration uses native Tailscale SSH."); fi
-else
-    access stage "$backup" "$admin"
-fi
-if ! host_phase verify-sysctl; then
-    if [[ -e /run/pcprep-vps-pending ]]; then access rollback "$backup"; fi
-    die "Kernel settings changed during firewall activation. Review the reported control."
-fi
-done_phase
 phase=Finished
+# vpsman looks for this, to know that pcprep prepared the server.
+install -d -m 0755 /etc/pcprep
+printf '{"hardened_at": "%s", "pcprep": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    "$(git -c safe.directory='*' -C "$script_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)" >/etc/pcprep/prepared.json
+chmod 0644 /etc/pcprep/prepared.json
 if [[ -e /run/pcprep-vps-pending ]]; then
     printf 'PENDING: keep this session open. Confirm from a new SSH login using the command above.\n'
 else
