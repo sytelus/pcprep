@@ -341,7 +341,7 @@ fi
 done_phase
 
 phase=Finished
-# vpsman looks for this, to know that pcprep prepared the server.
+# For other tools, to know that pcprep prepared the server.
 install -d -m 0755 /etc/pcprep
 printf '{"hardened_at": "%s", "pcprep": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     "$(git -c safe.directory='*' -C "$script_dir" rev-parse --short HEAD 2>/dev/null || echo unknown)" >/etc/pcprep/prepared.json

@@ -205,8 +205,6 @@ if [[ $START_TAILSCALE_AT_BOOT != 0 ]]; then
         printf '       sudo bash %q --disable\n       bash %q --only access\n' "$script_dir/enable_ssh.sh" "$script_dir/vps_sec_check.sh"
     fi
 fi
-echo
-echo "Next, to host websites on this server, run vpsman on your own computer: https://github.com/sytelus/vpsman"
 # Retain findings in the exit status.
 if (( harden_status == 2 || git_status )); then exit 2; fi
 exit "$report_status"

@@ -18,7 +18,7 @@ Windows, macOS, Ubuntu, and WSL.
 | Windows 11 | `windows/prepare_new_box.ps1` | [Windows setup](windows/README.md) | Coherent orchestrated setup; review its confirmation and security notes first |
 | macOS | `mac/prepare_new_box.sh` | [macOS setup](mac/README.md) | Coherent orchestrated setup with many opt-out environment variables |
 | Ubuntu / WSL | `ubuntu/prepare_new_box.sh` | [Ubuntu and WSL](docs/UBUNTU.md) | Orchestrated flow plus separately documented specialist/legacy helpers |
-| A new Ubuntu VPS | `ubuntu/new_vps.py`, on your own computer | [Set up a VPS](docs/VPS.md) | One command, from the provider's password to a hardened server. Then host websites on it with [vpsman](https://github.com/sytelus/vpsman) |
+| A new Ubuntu VPS | `ubuntu/new_vps.py`, on your own computer | [Set up a VPS](docs/VPS.md) | One command, from the provider's password to a hardened server |
 | CPU containers | `ubuntu/docker/cpu-devbox/` | [CPU devbox](ubuntu/docker/cpu-devbox/README.md) | Build and run scripts for an Ubuntu/Miniforge image |
 | NVIDIA GPU containers | `ubuntu/docker/gpu-devbox/` | [GPU devbox](ubuntu/docker/gpu-devbox/README.md) | NGC-based image; requires an NVIDIA-capable runtime |
 

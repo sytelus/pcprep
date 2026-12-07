@@ -10,8 +10,6 @@ python3 ubuntu/new_vps.py ADDRESS
 
 ![new_vps.py on your computer takes eight steps, each of which runs a script on the server.](vps-map.svg)
 
-Then, to host websites on the server, use [vpsman](https://github.com/sytelus/vpsman).
-
 ## If you can't log in
 
 Once set up, the server takes ssh only over [Tailscale](https://tailscale.com), a private network of your own devices. It watches that this works, and mends what it can:
@@ -52,11 +50,10 @@ On the server, in `~/GitHubSrc/pcprep`:
 | open or close ssh to the internet | `sudo bash ubuntu/enable_ssh.sh --enable` or `--disable` |
 | add an account | `sudo bash ubuntu/add_vps_users.sh NAME` |
 | work on private GitHub repositories | `bash ubuntu/vps_setup_git.sh` |
-| connect a Cloudflare tunnel without vpsman | `sudo bash ubuntu/vps_tunnel.sh` |
 | see what changed in `/etc` | `sudo git -C /etc log -p` |
 | see load and memory over time | `sar`, or Cockpit at `https://vps:9090` |
 
-The security check flags service files that no package installed, except those of vpsman and pcprep. Once you know that the rest are yours, `sudo bash ubuntu/vps_sec_check.sh --trust-units` stops that.
+The security check flags service files that no package installed. Once you know that they are yours, `sudo bash ubuntu/vps_sec_check.sh --trust-units` stops that until one changes.
 
 ## What hardening does
 
@@ -91,7 +88,7 @@ The [usual tools](UBUNTU.md#set-up-a-workstation-or-wsl), without those for a de
 
 | Tool | Notes |
 |---|---|
-| cloudflared | Cloudflare's tunnel. Connect it with `vpsman setup` or `vps_tunnel.sh`. Cloudflare's own `cloudflared service install <token>` leaves the token in the server's logs. |
+| cloudflared | [Cloudflare's tunnel](https://developers.cloudflare.com/tunnel/), by which visitors reach a server with no open ports. Installed, but not connected. |
 | Caddy | A web server, always running. It serves nothing until you put a file in `/etc/caddy/sites` and run `sudo systemctl reload caddy`. |
 | Cockpit | The server in a web page, reachable over Tailscale |
 | sysstat, etckeeper | Load over time, and a history of `/etc` |

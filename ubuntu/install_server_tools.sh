@@ -2,7 +2,7 @@
 # Install the server tools prepare_new_vps.sh wants (INSTALL_SERVER_PACKAGES=1):
 #
 #   cloudflared  Cloudflare Tunnel client, from Cloudflare's signed APT repository.
-#                Installed only; `sudo bash vps_tunnel.sh` (or vpsman) connects a tunnel.
+#                Installed only; it needs a tunnel from your Cloudflare account.
 #   caddy        Web server with automatic HTTPS, from Caddy's signed repository
 #                (Ubuntu's own package is years old). It runs, ready for sites in
 #                /etc/caddy/sites, and listens on nothing until you add one.

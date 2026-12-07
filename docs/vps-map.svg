@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="980" height="812" viewBox="0 0 980 812" role="img" font-family="Segoe UI, Helvetica, Arial, sans-serif">
 <title>What sets up a VPS, and what calls what</title>
-<desc>new_vps.py runs on your computer and takes eight steps. On the server they run: vps_first_login.sh, which makes your account; a download of pcprep; vps_tailscale_join.sh; prepare_new_vps.sh, which calls add_vps_users.sh, vps_storage.py, prepare_new_box.sh, vps_harden.sh and vps_setup_git.sh; vps_access.py, to confirm the new settings; enable_ssh.sh, to close ssh to the internet; a restart; and vps_sec_check.sh, the security report. Afterwards the ssh guard and automatic updates keep running, and vpsman can host websites.</desc>
+<desc>new_vps.py runs on your computer and takes eight steps. On the server they run: vps_first_login.sh, which makes your account; a download of pcprep; vps_tailscale_join.sh; prepare_new_vps.sh, which calls add_vps_users.sh, vps_storage.py, prepare_new_box.sh, vps_harden.sh and vps_setup_git.sh; vps_access.py, to confirm the new settings; enable_ssh.sh, to close ssh to the internet; a restart; and vps_sec_check.sh, the security report. Afterwards the ssh guard and automatic updates keep running.</desc>
 <defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M1 1L9 5L1 9Z" fill="#5F5E5A"/></marker></defs>
 <rect width="980" height="812" rx="14" fill="#FFFFFF"/>
 <rect x="20" y="20" width="264" height="636" rx="14" fill="#FAEEDA" stroke="#B7791F"/>
@@ -90,28 +90,20 @@
 <path d="M376 435H386" fill="none" stroke="#B9D8CC"/>
 <text x="390" y="440" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">vps_setup_git.sh</text>
 <text x="580" y="440" font-size="12.5" fill="#5F5E5A">GitHub access, if you gave a token</text>
-<rect x="20" y="676" width="300" height="116" rx="14" fill="#E6F6EF" stroke="#0F6E56"/>
+<rect x="20" y="676" width="460" height="116" rx="14" fill="#E6F6EF" stroke="#0F6E56"/>
 <text x="40" y="702" font-size="14" fill="#085041" font-weight="600">Keeps running on the server</text>
 <text x="40" y="728" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">ssh guard</text>
-<text x="302" y="728" font-size="12.5" fill="#5F5E5A" text-anchor="end">every 2 minutes</text>
+<text x="462" y="728" font-size="12.5" fill="#5F5E5A" text-anchor="end">every 2 minutes</text>
 <text x="40" y="750" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">automatic updates</text>
-<text x="302" y="750" font-size="12.5" fill="#5F5E5A" text-anchor="end">every day</text>
+<text x="462" y="750" font-size="12.5" fill="#5F5E5A" text-anchor="end">every day</text>
 <text x="40" y="772" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">fail2ban</text>
-<text x="302" y="772" font-size="12.5" fill="#5F5E5A" text-anchor="end">bans attackers</text>
-<rect x="340" y="676" width="300" height="116" rx="14" fill="#E6F6EF" stroke="#0F6E56"/>
-<text x="360" y="702" font-size="14" fill="#085041" font-weight="600">Run by hand, on the server</text>
-<text x="360" y="728" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">prepare_new_vps.sh</text>
-<text x="622" y="728" font-size="12.5" fill="#5F5E5A" text-anchor="end">again</text>
-<text x="360" y="750" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">vps_sec_check.sh</text>
-<text x="622" y="750" font-size="12.5" fill="#5F5E5A" text-anchor="end">is all well?</text>
-<text x="360" y="772" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">enable_ssh.sh</text>
-<text x="622" y="772" font-size="12.5" fill="#5F5E5A" text-anchor="end">open or close ssh</text>
-<rect x="660" y="676" width="300" height="116" rx="14" fill="#FAEEDA" stroke="#B7791F"/>
-<text x="680" y="702" font-size="14" fill="#633806" font-weight="600">Next, on your computer</text>
-<text x="680" y="728" font-size="12.5" fill="#633806" font-family="Consolas, Menlo, monospace">vpsman setup</text>
-<text x="942" y="728" font-size="12.5" fill="#5F5E5A" text-anchor="end">Cloudflare, email</text>
-<text x="680" y="750" font-size="12.5" fill="#633806" font-family="Consolas, Menlo, monospace">vpsman domain</text>
-<text x="942" y="750" font-size="12.5" fill="#5F5E5A" text-anchor="end">DNS, HTTPS</text>
-<text x="680" y="772" font-size="12.5" fill="#633806" font-family="Consolas, Menlo, monospace">vpsman deploy</text>
-<text x="942" y="772" font-size="12.5" fill="#5F5E5A" text-anchor="end">put an app on it</text>
+<text x="462" y="772" font-size="12.5" fill="#5F5E5A" text-anchor="end">bans attackers</text>
+<rect x="500" y="676" width="460" height="116" rx="14" fill="#E6F6EF" stroke="#0F6E56"/>
+<text x="520" y="702" font-size="14" fill="#085041" font-weight="600">Run by hand, on the server</text>
+<text x="520" y="728" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">prepare_new_vps.sh</text>
+<text x="942" y="728" font-size="12.5" fill="#5F5E5A" text-anchor="end">again</text>
+<text x="520" y="750" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">vps_sec_check.sh</text>
+<text x="942" y="750" font-size="12.5" fill="#5F5E5A" text-anchor="end">is all well?</text>
+<text x="520" y="772" font-size="12.5" fill="#085041" font-family="Consolas, Menlo, monospace">enable_ssh.sh</text>
+<text x="942" y="772" font-size="12.5" fill="#5F5E5A" text-anchor="end">open or close ssh</text>
 </svg>

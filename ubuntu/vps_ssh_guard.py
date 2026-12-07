@@ -15,7 +15,7 @@ minutes, this checks that it works, and mends what it can:
     sudo python3 vps_ssh_guard.py status     say how things are
     sudo python3 vps_ssh_guard.py remove
 
-What it did: journalctl -u pcprep-ssh-guard. vpsman also emails you about it.
+What it did: journalctl -u pcprep-ssh-guard.
 
 What it cannot see: trouble on your own computer, or access rules in Tailscale's admin console that
 keep your devices from the server. Then use your provider's web console (docs/VPS.md).
@@ -35,7 +35,7 @@ import time
 NAME = "pcprep-ssh-guard"
 INSTALLED = Path("/usr/local/lib/pcprep/vps_ssh_guard.py")  # a copy, so moving the repository is harmless
 UNITS = Path("/etc/systemd/system")
-STATE = Path("/run/pcprep-ssh-guard.json")  # vpsman and vps_sec_check.sh read this
+STATE = Path("/run/pcprep-ssh-guard.json")  # vps_sec_check.sh and other tools read this
 KEPT = Path("/var/lib/pcprep")  # what must survive a restart
 MEMORY = KEPT / "ssh-guard.json"
 GOOD_SSH = KEPT / "ssh-last-good"  # a copy of sshd's settings from when they were right

@@ -20,8 +20,6 @@ quick and safe to repeat, and your answers are remembered, except secrets. If Ta
 fails on the server, it opens ssh to the internet by itself, for your ssh key only, so that
 you are not locked out (vps_ssh_guard.py).
 
-Next, to host websites on it: https://github.com/sytelus/vpsman
-
 To give secrets without being asked, set these environment variables:
   VPS_LOGIN_PASSWORD   the provider's password
   VPS_TAILSCALE_KEY    a Tailscale API token or auth key
@@ -1053,9 +1051,6 @@ def main():
     if not options.no_tailscale:
         screen.write(f"If it fails:     turn on Tailscale on this computer. If Tailscale fails on the server, ssh {name.split()[-1]}-rescue works 10 minutes later."
                      if " " not in name else "If it fails:     turn on Tailscale on this computer.")
-    deploy = next((a for a in options.accounts.split() if a.endswith("deploy")), None)
-    screen.write(f"Host websites:   vpsman setup --server {name}-deploy" if deploy and " " not in name else "Host websites:   vpsman setup")
-    screen.write("                 (https://github.com/sytelus/vpsman)")
     if os.environ.get("TS_API_TOKEN"):
         left_to_do.append("Revoke the Tailscale API token you made: https://login.tailscale.com/admin/settings/keys")
     for item in left_to_do:

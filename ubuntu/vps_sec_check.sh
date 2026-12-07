@@ -47,7 +47,7 @@
 #                     server is yours, in /etc/pcprep/known-units. The report warns
 #                     about service files that no package installed, and then only
 #                     about ones added or changed since. Review them first. Those
-#                     of vpsman and pcprep are recognized without this.
+#                     of pcprep are recognized without this.
 #   --quick           Skip the slow full package-integrity scan (dpkg --verify).
 #   --verbose, -v     Show every detail line instead of the first few per check.
 #   --no-color        Plain output (also NO_COLOR=1). PCPREP_COLOR=1 forces color.
@@ -658,23 +658,14 @@ local_units() {
       find /usr/lib/systemd/system /usr/lib/systemd/user -maxdepth 1 -type f 2>/dev/null | unowned; }
 }
 
-# Whether a service file is known: unchanged since --trust-units recorded it, or written by
-# vpsman or pcprep. Names and first lines can be faked, so the report still lists those.
+# Whether a service file is known: unchanged since --trust-units, or another tool, recorded it in
+# KNOWN_UNITS, or written by pcprep. First lines can be faked, so the report still lists those.
 unit_known() {
-    local f=$1 name=${1##*/} first app
+    local f=$1 name=${1##*/} first
     if [[ -f $KNOWN_UNITS ]] && sha256sum -- "$f" 2>/dev/null | grep -qxFf - -- "$KNOWN_UNITS"; then return 0; fi
     [[ ${f%/*} == "${VPS_SEC_UNIT_DIR:-/etc/systemd/system}" ]] || return 1
     IFS= read -r first < "$f" || :
     case $name in
-        app-*.service|app-*.timer)
-            # vpsman's apps are registered in a root-only folder.
-            for app in /etc/vpsman/apps/*.json; do
-                app=${app##*/} app=${app%.json}
-                [[ $name == "app-$app".* || $name == "app-$app"-* ]] && return 0
-            done
-            return 1 ;;
-        vpsman-*) [[ $first == '# Written by vpsman'* ]] ;;
-        cloudflared.service) [[ $first == *'Written by vpsman.' || $first == *'Written by pcprep vps_tunnel.sh.' ]] ;;
         var-lib-pcprep-swapfile.swap|pcprep-ssh-guard.*) [[ $first == '# Managed by pcprep '* ]] ;;
         *) return 1 ;;
     esac
@@ -730,7 +721,7 @@ check_persistence() {
             detail "Local systemd unit (older than window): $f"
         fi
     done <<< "$units"
-    ((known)) && info "$(plural "$known" 'service file') from vpsman, pcprep or --trust-units (listed in details)"
+    ((known)) && info "$(plural "$known" 'service file') from pcprep or --trust-units (listed in details)"
     ((strange)) && info "once you have confirmed that the systemd units above are yours: bash $SCRIPT_PATH --trust-units"
     local wants; wants=$(find /etc/systemd/system -type l -lname '*' 2>/dev/null | while read -r l; do t=$(readlink -f -- "$l"); [[ $t == /tmp/* || $t == /home/* || $t == /dev/shm/* || $t == /var/tmp/* ]] && echo "$l -> $t"; done)
     [[ -n $wants ]] && while IFS= read -r l; do crit "systemd unit link points into a user/temp directory: $l"; found=1; done <<< "$wants"

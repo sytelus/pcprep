@@ -415,8 +415,8 @@ class SshFiles(SecCheck):
     def test_known_service_files_are_listed_and_changed_or_new_ones_are_flagged(self):
         units = self.root / "units"
         units.mkdir()
-        (units / "cloudflared.service").write_text("# Connector. Written by pcprep vps_tunnel.sh.\n[Unit]\n")
-        (units / "app-evil.service").write_text("# Written by vpsman from evil\n[Unit]\n")  # not a registered app
+        (units / "pcprep-ssh-guard.service").write_text("# Managed by pcprep vps_ssh_guard.py\n[Unit]\n")
+        (units / "pcprep-evil.service").write_text("# Managed by pcprep vps_ssh_guard.py\n[Unit]\n")  # not a name of ours
         (units / "mine.service").write_text("[Unit]\n")
         env = {"VPS_SEC_UNIT_DIR": str(units), "VPS_SEC_KNOWN_UNITS": str(self.root / "known")}
 
@@ -424,7 +424,7 @@ class SshFiles(SecCheck):
             out = self.bash(f"""unowned() {{ :; }}
 for f in "{units}"/*; do unit_known "$f" && echo "known ${{f##*/}}" || echo "strange ${{f##*/}}"; done""", env_extra=env)
             return out.stdout.split("\n")
-        self.assertEqual(verdicts()[:3], ["strange app-evil.service", "known cloudflared.service", "strange mine.service"])
+        self.assertEqual(verdicts()[:3], ["strange mine.service", "strange pcprep-evil.service", "known pcprep-ssh-guard.service"])
         self.bash(f'unowned() {{ :; }}; local_units() {{ ls -d "{units}"/*; }}; trust_units', env_extra=env)
         self.assertNotIn("strange", " ".join(verdicts()))
         (units / "mine.service").write_text("[Unit]\nDescription=changed\n")
