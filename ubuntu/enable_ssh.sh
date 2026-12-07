@@ -15,8 +15,8 @@ Usage: $name [--enable | --disable | --status | --help]
        $name --detect-access PORT
 
   --enable   Add the unrestricted UFW allow rule for TCP/22 (also the default).
-  --disable  Allow TCP/22 on tailscale0 and UDP/41641, then remove the
-             unrestricted TCP/22 allow rule. Additional SSH rules are reported.
+  --disable  Allow TCP/22 on tailscale0 and UDP/41641, then remove the rules
+             that let anyone reach TCP/22. Additional SSH rules are reported.
   --status   Show UFW policy, local TCP/22 listeners, Tailscale and this session.
   --check-tailscale  Read-only check of UFW policy, Tailscale and a listener on PORT.
              An optional address must be a usable local Tailscale destination.
@@ -183,6 +183,7 @@ report_tailscale() {
     local -a fields
     tail_ips=()
     tail_online=0
+    tail_state=unknown
     if ! command -v tailscale >/dev/null; then
         echo 'Tailscale: not installed.'
         return 0
@@ -205,6 +206,7 @@ except (ValueError, KeyError, AttributeError, TypeError):
         return 1
     fi
     read -r -a fields <<< "$summary"
+    tail_state=${fields[0]}
     printf 'Tailscale: %s (self %s).\n' "${fields[0]}" "${fields[1]}"
     [[ ${fields[0]} == Running && ${fields[1]} == online ]] || return 0
     tail_online=1
@@ -303,7 +305,7 @@ verify_tailnet_rule() {
 }
 
 do_disable() {
-    local required_families addr
+    local required_families addr rules rule action target
     local -a ssh_ips
     require_active
     required_families=$public_families
@@ -342,6 +344,17 @@ do_disable() {
     else
         echo 'No unrestricted TCP/22 allow rule to remove.'
     fi
+    # Other ways to write the same rule, such as the "ufw allow OpenSSH" in some images.
+    rules=$(run_ufw show added)
+    while IFS= read -r rule; do
+        rule=${rule%% comment *}
+        case $rule in
+            'ufw allow 22'|'ufw limit 22'|'ufw limit 22/tcp'|'ufw allow OpenSSH'|'ufw limit OpenSSH')
+                read -r _ action target <<< "$rule"
+                run_ufw delete "$action" "$target" </dev/null ;;
+        esac
+    done <<< "$rules"
+    require_active
     report_firewall
     if [[ -n $public_families || -n $other_allows || ! $incoming_policy =~ ^(deny|reject)$ ]]; then
         echo 'Error: the listed rules or incoming policy could still allow TCP/22 outside tailscale0. Review the UFW report.' >&2
@@ -457,7 +470,9 @@ detect_access() {
     python3 "$dir/vps_audit.py" ingress "${tail_ips[@]}" <<< "$firewall_report" || rc=$?
     case $rc in 0|2) ;; *) echo 'Error: local exposure inspection failed.' >&2; return "$rc";; esac
     if (( ${#tail_ips[@]} == 0 )); then
-        if (( tail_online )) || [[ -d /sys/class/net/tailscale0 ]]; then
+        # tailscaled can create its interface before it has ever logged in. Without a login it
+        # has no address, so this session cannot have come through it.
+        if (( tail_online )) || [[ -d ${PCPREP_SYS_NET:-/sys/class/net}/tailscale0 && $tail_state != NeedsLogin ]]; then
             session_route=unknown
             echo 'Tailscale state or its kernel interface exists without a verified address. The login route is unknown.'
         elif [[ $session_route == unknown ]]; then session_route=no-tailnet; fi

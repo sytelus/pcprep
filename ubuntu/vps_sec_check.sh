@@ -23,7 +23,7 @@
 #   item, so nothing important scrolls away.
 #
 # READ-ONLY
-#   The script makes no changes. It doesn't run `apt update`, restart services
+#   The report makes no changes (only --trust-units does). It doesn't run `apt update`, restart services
 #   or edit files. The only thing it writes is a private temporary directory,
 #   which it deletes when it exits. Reading the logs, /etc/shadow and other
 #   processes needs root, so when run as a regular user it re-runs itself
@@ -43,6 +43,11 @@
 #                     running this script are always trusted. The summary suggests
 #                     the line to add when it sees logins from unknown networks.
 #   --only IDS        Run only these checks (comma separated; see --list).
+#   --trust-units     Instead of a report: record that every service file now on this
+#                     server is yours, in /etc/pcprep/known-units. The report warns
+#                     about service files that no package installed, and then only
+#                     about ones added or changed since. Review them first. Those
+#                     of vpsman and pcprep are recognized without this.
 #   --quick           Skip the slow full package-integrity scan (dpkg --verify).
 #   --verbose, -v     Show every detail line instead of the first few per check.
 #   --no-color        Plain output (also NO_COLOR=1). PCPREP_COLOR=1 forces color.
@@ -68,6 +73,8 @@
 #   VPS_SEC_ALLOW_NONROOT=1  run without root (checks will report errors)
 #   VPS_SEC_AUTHLOG_DIR      directory holding auth.log* and dpkg.log* (default /var/log)
 #   VPS_SEC_SSHD_DIR         sshd config directory for change dates (default /etc/ssh)
+#   VPS_SEC_UNIT_DIR         directory of local service files (default /etc/systemd/system)
+#   VPS_SEC_KNOWN_UNITS      record of trusted service files (default /etc/pcprep/known-units)
 
 set -uo pipefail
 
@@ -84,6 +91,8 @@ SINCE_INPUT='30 days ago'
 TRUST_NETS=()
 ONLY=''
 QUICK=0
+TRUST_UNITS=0
+KNOWN_UNITS=${VPS_SEC_KNOWN_UNITS:-/etc/pcprep/known-units}
 VERBOSE=0
 COLOR_MODE=auto
 DETAIL_LINES=12
@@ -136,6 +145,7 @@ parse_args() {
             --only) (($# >= 2)) || die_usage "--only needs check IDs"; ONLY=$2; shift ;;
             --only=*) ONLY=${1#*=} ;;
             --quick) QUICK=1 ;;
+            --trust-units) TRUST_UNITS=1 ;;
             -v|--verbose) VERBOSE=1 ;;
             --no-color) COLOR_MODE=never ;;
             --list) for c in "${CHECKS[@]}"; do IFS='|' read -r id cat title _ <<< "$c"; printf '%-12s %s  %s\n' "$id" "$cat" "$title"; done; exit 0 ;;
@@ -641,6 +651,51 @@ check_privuse() {
     [[ -z $bad ]] && ok "no failed sudo attempts; $(grep -c . <<< "$sudo_lines") sudo commands logged"
 }
 
+# Service files that no package installed: local ones, and unowned files in the vendor directory.
+local_units() {
+    { find "${VPS_SEC_UNIT_DIR:-/etc/systemd/system}" /etc/systemd/user -type f 2>/dev/null
+      find /home /root -path '*/.config/systemd/user/*' -type f 2>/dev/null
+      find /usr/lib/systemd/system /usr/lib/systemd/user -maxdepth 1 -type f 2>/dev/null | unowned; }
+}
+
+# Whether a service file is known: unchanged since --trust-units recorded it, or written by
+# vpsman or pcprep. Names and first lines can be faked, so the report still lists those.
+unit_known() {
+    local f=$1 name=${1##*/} first app
+    if [[ -f $KNOWN_UNITS ]] && sha256sum -- "$f" 2>/dev/null | grep -qxFf - -- "$KNOWN_UNITS"; then return 0; fi
+    [[ ${f%/*} == "${VPS_SEC_UNIT_DIR:-/etc/systemd/system}" ]] || return 1
+    IFS= read -r first < "$f" || :
+    case $name in
+        app-*.service|app-*.timer)
+            # vpsman's apps are registered in a root-only folder.
+            for app in /etc/vpsman/apps/*.json; do
+                app=${app##*/} app=${app%.json}
+                [[ $name == "app-$app".* || $name == "app-$app"-* ]] && return 0
+            done
+            return 1 ;;
+        vpsman-*) [[ $first == '# Written by vpsman'* ]] ;;
+        cloudflared.service) [[ $first == *'Written by vpsman.' || $first == *'Written by pcprep vps_tunnel.sh.' ]] ;;
+        var-lib-pcprep-swapfile.swap) [[ $first == '# Managed by pcprep '* ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+# --trust-units
+trust_units() {
+    local f n=0
+    WORK=$(mktemp -d -t vps_sec_check.XXXXXX) || return 3
+    trap 'rm -rf "$WORK"' EXIT
+    install -d -m 0755 -- "${KNOWN_UNITS%/*}" || return 3
+    while IFS= read -r f; do
+        sha256sum -- "$f" >> "$WORK/known" || return 3
+        printf '  %s\n' "$f"
+        n=$((n + 1))
+    done < <(local_units | sort)
+    touch "$WORK/known"
+    install -m 0644 -- "$WORK/known" "$KNOWN_UNITS" || return 3
+    echo "Recorded $(plural "$n" 'service file') in $KNOWN_UNITS. The report will warn when one changes or a new one appears."
+}
+
 check_persistence() {
     local f found=0
     if [[ -f /etc/ld.so.preload ]] && grep -qvE '^[[:space:]]*(#|$)' /etc/ld.so.preload; then
@@ -663,19 +718,20 @@ check_persistence() {
         [[ -z $f ]] && continue
         warn "cron file not installed by any package: $f ($(stat -c '%y' -- "$f" | cut -c1-16)) — review it"; found=1
     done < <(unowned <<< "$cronfiles")
-    # systemd units: locally-created units anywhere, plus unowned files in the vendor directory.
-    local units; units=$( { find /etc/systemd/system /etc/systemd/user -type f 2>/dev/null
-                            find /home /root -path '*/.config/systemd/user/*' -type f 2>/dev/null
-                            find /usr/lib/systemd/system /usr/lib/systemd/user -maxdepth 1 -type f 2>/dev/null | unowned; } )
+    local units known=0 strange=0; units=$(local_units)
     while IFS= read -r f; do
         [[ -z $f ]] && continue
         local mt; mt=$(stat -c %Y -- "$f")
-        if [[ $f == /usr/* ]] || in_window "$mt"; then
-            warn "systemd unit not from a package: $f (modified $(fmt_epoch "$mt")) — confirm you created it"; found=1
+        if unit_known "$f"; then
+            detail "Known service file: $f (modified $(fmt_epoch "$mt"))"; known=$((known + 1))
+        elif [[ $f == /usr/* ]] || in_window "$mt"; then
+            warn "systemd unit not from a package: $f (modified $(fmt_epoch "$mt")) — confirm you created it"; found=1; strange=1
         else
             detail "Local systemd unit (older than window): $f"
         fi
     done <<< "$units"
+    ((known)) && info "$(plural "$known" 'service file') from vpsman, pcprep or --trust-units (listed in details)"
+    ((strange)) && info "once you have confirmed that the systemd units above are yours: bash $SCRIPT_PATH --trust-units"
     local wants; wants=$(find /etc/systemd/system -type l -lname '*' 2>/dev/null | while read -r l; do t=$(readlink -f -- "$l"); [[ $t == /tmp/* || $t == /home/* || $t == /dev/shm/* || $t == /var/tmp/* ]] && echo "$l -> $t"; done)
     [[ -n $wants ]] && while IFS= read -r l; do crit "systemd unit link points into a user/temp directory: $l"; found=1; done <<< "$wants"
     [[ -x /etc/rc.local ]] && { warn "/etc/rc.local exists and is executable — review it"; found=1; }
@@ -1658,6 +1714,7 @@ print_summary() {
 main() {
     parse_args "$@"
     ensure_root "$@"
+    if ((TRUST_UNITS)); then trust_units; exit; fi
     setup_style
     WORK=$(mktemp -d -t vps_sec_check.XXXXXX) || { echo "cannot create a temporary directory" >&2; exit 3; }
     chmod 700 "$WORK"

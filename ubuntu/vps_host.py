@@ -141,6 +141,10 @@ def services(backup):
         run("systemctl", "mask", "--now", *present)
         for unit in present:
             state = unit_state(unit)
+            if state["ActiveState"] == "failed":
+                # A timer fails when the service it starts is masked under it.
+                run("systemctl", "reset-failed", unit)
+                state = unit_state(unit)
             if state["UnitFileState"] != "masked" or state["ActiveState"] != "inactive":
                 raise ValueError(f"{unit} did not stop and mask: {state}")
             record_change(backup, f"Stopped and masked {unit}.")

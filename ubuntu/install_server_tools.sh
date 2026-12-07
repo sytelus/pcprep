@@ -2,10 +2,10 @@
 # Install the server tools prepare_new_vps.sh wants (INSTALL_SERVER_PACKAGES=1):
 #
 #   cloudflared  Cloudflare Tunnel client, from Cloudflare's signed APT repository.
-#                Installed only; create a tunnel with `sudo cloudflared service install <token>`.
+#                Installed only; `sudo bash vps_tunnel.sh` (or vpsman) connects a tunnel.
 #   caddy        Web server with automatic HTTPS, from Caddy's signed repository
-#                (Ubuntu's own package is years old). Its service starts with the
-#                stock welcome page on port 80, which UFW keeps off the internet.
+#                (Ubuntu's own package is years old). It runs, ready for sites in
+#                /etc/caddy/sites, and listens on nothing until you add one.
 #   cockpit      Browser admin console on port 9090, from Ubuntu's archive, without
 #                recommended extras (NetworkManager and udisks2 would fight the
 #                VPS's own networking and hardening). Reach it over Tailscale.
@@ -70,10 +70,38 @@ if grep -qs '^ENABLED="true"' /etc/default/sysstat; then
     echo "sysstat history collection is already enabled."
 else
     echo "Enabling sysstat history collection."
-    sudo dpkg-reconfigure -f noninteractive sysstat
+    # Where the image already had sysstat turned off, as Ubuntu 24.04's does, the package
+    # takes its answer from this file rather than from the one given above.
+    sudo sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
 fi
 sudo systemctl enable --now sysstat.service
 grep -qs '^ENABLED="true"' /etc/default/sysstat || die "sysstat collection is still disabled in /etc/default/sysstat."
+
+# Replace the package's own welcome page. A Caddyfile you edited is left alone.
+caddyfile=/etc/caddy/Caddyfile
+stock=$(dpkg-query -W -f='${Conffiles}\n' caddy | awk -v f="$caddyfile" '$1 == f {print $2}')
+if [[ $(md5sum < "$caddyfile" | cut -d' ' -f1) == "$stock" ]]; then
+    sudo install -d -m 0755 /etc/caddy/sites
+    sudo tee "$caddyfile" >/dev/null <<'CADDY'
+# Managed by pcprep install_server_tools.sh until you edit it.
+# Put each site in its own file in /etc/caddy/sites, then: sudo systemctl reload caddy
+# Sites listen on this server only, for a Cloudflare tunnel to reach. For example:
+#
+#   http://:8080 {
+#       root * /srv/www/example
+#       file_server
+#   }
+{
+	default_bind 127.0.0.1 [::1]
+	auto_https off
+}
+
+import /etc/caddy/sites/*
+CADDY
+    caddy validate --config "$caddyfile" --adapter caddyfile >/dev/null 2>&1 || die "Caddy rejected the new $caddyfile."
+    sudo systemctl restart caddy.service
+    echo "Caddy is running and ready for sites in /etc/caddy/sites. It listens on no public port."
+fi
 
 # Every package keeps working without a service of its own except these.
 for unit in caddy.service cockpit.socket sysstat.service; do
@@ -84,4 +112,3 @@ systemctl is-enabled --quiet etckeeper.timer 2>/dev/null || echo "etckeeper.time
 
 echo "Installed: $(cloudflared --version 2>&1 | head -n1); caddy $(caddy version | cut -d' ' -f1); cockpit $(dpkg-query -W -f='${Version}' cockpit); sysstat and etckeeper."
 echo "Cockpit: https://<this server's Tailscale name>:9090 from a tailnet device. It logs in with an account password."
-echo "Caddy serves its welcome page on port 80 until you edit /etc/caddy/Caddyfile. Prefer binding sites to 127.0.0.1 behind cloudflared."

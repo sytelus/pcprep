@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Join this machine to a tailnet, enable MagicDNS and disable this device's key expiry.
 # Run interactively after preparation. An optional TS_API_TOKEN authorizes admin settings.
+#   bash ubuntu/vps_tailscale_join.sh [hostname]
+# For an unattended join, put an auth key in a private file and its path in
+# TS_AUTHKEY_FILE. TS_LOGIN_SERVER joins a Headscale server instead of Tailscale.
 # Exit 0: verified. Exit 1: join/check failed. Exit 2: joined, with manual admin steps.
 set -Eeuo pipefail
 export LC_ALL=C
@@ -10,10 +13,17 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 default_name=$(hostname)
 default_name=${default_name%%.*}
+(( $# <= 1 )) || die "Usage: bash $0 [hostname]"
+given=${1:-}
 while true; do
-    printf 'Tailscale hostname [%s]: ' "$default_name" >&2
-    IFS= read -r name || die "No hostname was entered. Run interactively and press Enter to use the machine name."
-    name=${name:-$default_name}
+    if [[ -n $given ]]; then
+        name=$given
+        given=
+    else
+        printf 'Tailscale hostname [%s]: ' "$default_name" >&2
+        IFS= read -r name || die "No hostname was entered. Run interactively and press Enter to use the machine name."
+        name=${name:-$default_name}
+    fi
     if [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
         name=${name,,}
         break
@@ -32,8 +42,15 @@ settings="$script_dir/tailscale_join_settings.py"
 state=$(/usr/bin/python3 -I "$settings" --state)
 case $state in
     NeedsLogin)
-        echo "Joining as $name. Open the login URL Tailscale prints and approve this machine if prompted."
-        sudo tailscale up --hostname="$name"
+        join=(--hostname="$name")
+        if [[ -n ${TS_LOGIN_SERVER:-} ]]; then join+=(--login-server="$TS_LOGIN_SERVER"); fi
+        if [[ -n ${TS_AUTHKEY_FILE:-} ]]; then
+            echo "Joining as $name with the auth key in $TS_AUTHKEY_FILE."
+            join+=(--auth-key="file:$TS_AUTHKEY_FILE" --timeout=2m)
+        else
+            echo "Joining as $name. Open the login URL Tailscale prints and approve this machine if prompted."
+        fi
+        sudo tailscale up "${join[@]}"
         ;;
     Running|Stopped)
         echo "This machine already has a Tailscale profile. Setting its hostname to $name."

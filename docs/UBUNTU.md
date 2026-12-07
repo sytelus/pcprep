@@ -118,39 +118,51 @@ checked against a SHA-256, so a different Miniconda or Zellij version also needs
 
 ## Set up a VPS
 
-Run these steps from the non-root account you use to administer the VPS.
+On **your own computer** (Windows, macOS or Linux, with Python 3.9 or newer and ssh):
 
-1. **Log in with an SSH key** as your regular admin user and run `bash ubuntu/prepare_new_vps.sh`
-   in that terminal. At the reminder, read `learnings/vps_setup.md` and press any key
-   to continue. Setup creates `sy_agent`, `sy_dev` and `sy_deploy`, configures swap
-   and persistent logs, runs the server package setup, and upgrades the installed packages.
-2. **Keep the SSH session open during hardening.** Preparation runs `vps_harden.sh`
-   with sudo. It inspects local ingress and selects Tailscale or direct SSH
-   automatically. If it stages an access change, use a second SSH login to run
-   the printed confirmation command within 10 minutes. The timer restores the previous
-   SSH and firewall configuration if confirmation expires.
-3. **Review the security report**, which runs next in the original session.
-   Its findings remain visible in the final exit status even if Git setup succeeds.
-4. **Set up GitHub access for your Linux account.** The final step, `vps_setup_git.sh`,
-   shows the token creation URL and waits for Enter. Select the repositories the VPS
-   needs. Grant **Contents** read access for cloning and pulling, or read and write
-   if it will push. Paste the token at the separate prompt. To repeat only this step,
-   run `bash ubuntu/vps_setup_git.sh`. [GitHub token settings](https://github.com/settings/personal-access-tokens/new)
-5. **Join Tailscale and close public SSH, by hand.** Hardening runs while SSH is
-   still public, so it keeps direct access. At the end, setup prints whichever
-   steps remain: `bash ubuntu/vps_tailscale_join.sh` (approve the login URL), then,
-   from a new login over Tailscale (`ssh <you>@<tailscale-name>`),
-   `sudo bash ubuntu/enable_ssh.sh --disable` and
-   `bash ubuntu/vps_sec_check.sh --only access`. Keep the original session open
-   until the tailnet login works.
+```bash
+python3 ubuntu/new_vps.py ADDRESS
+```
 
-An offline run defers the package upgrade and all three finishing scripts. Rerun
-`NO_NET=0 bash ubuntu/prepare_new_vps.sh` when connected.
+On Windows, type `python` instead of `python3`.
+
+`ADDRESS` is the new server's address, from your provider. The script asks its
+questions at the start, then takes the server from the provider's password to
+finished in 30 to 45 minutes:
+
+| Step | What happens |
+|---|---|
+| 1. Make your account | Logs in with the provider's login, changes its password if it has expired, and creates your account with your SSH key and passwordless sudo |
+| 2. Download pcprep | Clones it to `~/GitHubSrc/pcprep` on the server |
+| 3. Join Tailscale | Puts the server on your private network. Every later step uses it. |
+| 4. Set up the server | Runs `prepare_new_vps.sh`: [accounts](#extra-accounts), [swap and logs](#how-much-disk-space-does-vps-preparation-use-for-swap-and-logs), tools, upgrades, [hardening](#what-hardening-does), and GitHub access if you gave a token. It runs as a service, so a lost connection does not stop it. |
+| 5. Keep the new settings | Logs in again. Without that, the server restores its old SSH and firewall settings in 10 minutes. |
+| 6. Close the old doors | Disables the provider's login, and closes SSH to the internet |
+| 7. Restart | Checks that you can still get in. If Tailscale does not come back, the server opens SSH to the internet again after 10 minutes, for keys only. |
+| 8. Check security | Runs the [security report](#check-for-break-ins-and-vulnerabilities), and adds the server to your `~/.ssh/config` |
+
+**If it stops, fix what it says and run it again.** Repeating the finished steps
+takes a few minutes. It remembers your answers in `~/.pcprep/vps/ADDRESS/`, next to
+its logs. It saves no secrets there, except the provider's password if it had to
+change that, until the provider's login is disabled.
+
+To answer without being asked, use the options that `--help` lists, with `--yes`.
+Secrets come from environment variables, which keeps them out of your shell history:
+
+| Variable | What for | Without it |
+|---|---|---|
+| `VPS_LOGIN_PASSWORD` | The provider's password | It asks, unless your SSH key already works |
+| `VPS_TAILSCALE_KEY` | A [Tailscale API token or auth key](https://login.tailscale.com/admin/settings/keys). An API token also turns off key expiry for the server. | You approve the server in the browser |
+| `VPS_GITHUB_TOKEN` | A [GitHub token](https://github.com/settings/personal-access-tokens/new) that can read or write Contents, to work on private repositories on the server | Skipped. Add one later on the server: `bash ubuntu/vps_setup_git.sh` |
+| `VPS_CONSOLE_PASSWORD` | A password for your account, for the provider's console and Cockpit. It never works over SSH. | Skipped. Add one later on the server: `sudo passwd <you>` |
+
+**To repeat only the server's part,** for example on a server that is already set
+up, run `bash ubuntu/prepare_new_vps.sh` there, as your regular user. It prints the
+steps that need a second login. Offline, it does what it can, and the rest when you
+rerun it with `NO_NET=0`.
 
 Optional afterwards: `sudo pro attach <token>` for Ubuntu Pro security fixes to
-universe packages such as Cockpit (free for personal use), `sudo passwd <you>`
-if you want Cockpit or the provider's console login (SSH stays key-only), and a
-`~/.config/vps_sec_check/trusted_networks` entry for your home network.
+universe packages such as Cockpit (free for personal use).
 
 ### How much disk space does VPS preparation use for swap and logs?
 
@@ -193,8 +205,8 @@ With `INSTALL_SERVER_PACKAGES=1` (the VPS default), `install_server_tools.sh` in
 
 | Tool | Source | Updates | Notes |
 |---|---|---|---|
-| `cloudflared` | Cloudflare's APT repository | unattended-upgrades | Installed only. Create a tunnel in the Cloudflare dashboard, then run `sudo cloudflared service install <token>`. Its metrics port binds to `127.0.0.1`. |
-| `caddy` | Caddy's APT repository (Ubuntu's package is years old) | unattended-upgrades | Serves its welcome page on port 80 until you edit `/etc/caddy/Caddyfile`. Bind sites to `127.0.0.1` behind cloudflared. |
+| `cloudflared` | Cloudflare's APT repository | unattended-upgrades | Installed only. To connect a tunnel, use vpsman, or run `sudo bash ubuntu/vps_tunnel.sh`. Don't run Cloudflare's own `cloudflared service install <token>`, which leaves the token in the server's logs and runs as root. |
+| `caddy` | Caddy's APT repository (Ubuntu's package is years old) | unattended-upgrades | Always running, and listens on nothing until you add a site: put a file in `/etc/caddy/sites` and run `sudo systemctl reload caddy`. Sites listen on `127.0.0.1` only, for cloudflared to reach. A Caddyfile you edited is left alone. |
 | `cockpit` | Ubuntu archive, no recommended extras | Ubuntu security updates | Browser admin console at `https://<server>:9090` from a tailnet device. It needs an account password. NetworkManager and udisks2 are left out because they conflict with the VPS's networking and hardening. |
 | `sysstat` | Ubuntu archive | Ubuntu security updates | History collection is turned on. View it with `sar`. |
 | `etckeeper` | Ubuntu archive | Ubuntu security updates | `/etc` becomes a root-only Git repository, committed around every APT run and daily. Use `sudo git -C /etc log -p`. |
@@ -207,17 +219,17 @@ from the repository that later updates it. `53pcprep-app-updates` lets
 unattended-upgrades update Node.js, mise, cloudflared and Caddy. The setup's
 update check confirms each one is eligible.
 
-UFW blocks Caddy and Cockpit from the internet. Tailscale accepts tailnet traffic
-before UFW, so every device on your tailnet can reach them. `vps_sec_check.sh`
+UFW blocks Cockpit from the internet. Tailscale accepts tailnet traffic
+before UFW, so every device on your tailnet can reach it. `vps_sec_check.sh`
 reports such listeners as information. It warns only when the firewall lets the
 internet in.
 
 ### Join the VPS to Tailscale
 
-Boot startup runs the daemon. `prepare_new_vps.sh` prints this step at the end. To
-enroll or rename the VPS, run `bash ubuntu/vps_tailscale_join.sh` as your regular user. Press Enter to use the machine's short hostname, or enter a
-different name. On first login, open the URL that Tailscale prints. On reruns, the
-script keeps the profile's other settings. It prints the assigned name and IPs.
+`new_vps.py` does this. To do it by hand, or to rename the VPS, run
+`bash ubuntu/vps_tailscale_join.sh` there as your regular user. Press Enter to use
+the machine's short hostname, or enter a different name. On first login, open the
+URL that Tailscale prints. On reruns, the script keeps the profile's other settings.
 
 `vps_harden.sh` exempts Tailscale addresses from fail2ban by default. On other
 machines with fail2ban, `install_tailscale.sh` recommends exempting them, so a
@@ -238,30 +250,12 @@ change. Without sufficient access, it prints the exact console steps. Exit `0`
 means verified, `1` means the join or connection check failed, and `2` means
 the VPS is connected with admin steps remaining. [Tailscale API](https://tailscale.com/api)
 
-### Your SSH key comes first
+### Extra accounts
 
-After hardening, the server accepts only SSH keys, not passwords. It reads the
-public keys for an account from `~/.ssh/authorized_keys`, or from whatever file
-`AuthorizedKeysFile` names in `sshd_config`, for example in a `Match User`
-block. The scripts use whichever file `sshd` uses.
-
-If you can't log in with a key yet, add yours once from your own computer. Make
-one first with `ssh-keygen -t ed25519` if you need to.
-
-```powershell
-type $env:USERPROFILE\.ssh\id_ed25519.pub | ssh shitals@<server> "umask 077; mkdir -p ~/.ssh; cat >> ~/.ssh/authorized_keys"
-```
-
-On Linux, macOS or Git Bash, `ssh-copy-id shitals@<server>` does the same.
-
-Without a shareable key, preparation skips creating new `sy_*` accounts and prints
-the key setup instructions. Hardening checks the selected admin's own SSH key.
-If that check fails, add the key and rerun preparation to finish the remaining stages.
-
-### The `sy_*` accounts
-
-[add_vps_users.sh](../ubuntu/add_vps_users.sh) gives each account passwordless
-sudo and your public keys. Key lines with options such as `from=` are skipped
+Setup can add accounts for agents and deployments: `sy_agent`, `sy_dev` and
+`sy_deploy`, or the names you give, or none.
+[add_vps_users.sh](../ubuntu/add_vps_users.sh) gives each one passwordless sudo and
+your public keys. Key lines with options such as `from=` are skipped
 and reported, because copying them without their limits would be unsafe.
 Accounts that already exist are left alone.
 
@@ -284,7 +278,7 @@ lists completed phases, findings, the private log and backups at exit.
 - **Who keeps SSH access:** a new allowlist includes your admin, the review-only
   cloud-init logins described below and accounts with their own `Match User` block.
   `add_user.sh` writes one for each
-  account it creates, so the `sy_*` accounts keep access. Give any other account
+  account it creates, so the extra accounts keep access. Give any other account
   such a block, or an `AllowUsers` entry, before you run the script. If an
   `AllowUsers` list already exists, the script only adds your admin account to
   it.
@@ -530,6 +524,10 @@ anything critical and 3 when a check could not finish.
   `~/.config/vps_sec_check/trusted_networks`; `--trust <CIDR>` works for one
   run. Tailscale addresses and the network of your current session are always
   trusted.
+- **Service files that no package installed are flagged,** except those of vpsman and
+  pcprep. Once you have checked that the rest are yours, run
+  `sudo bash ubuntu/vps_sec_check.sh --trust-units`, and only new or changed ones are
+  flagged after that.
 - `--quick` skips the package checksum scan, `--only logins,keys` runs some
   checks (`--list` names them), and `--verbose` shows every detail line.
 

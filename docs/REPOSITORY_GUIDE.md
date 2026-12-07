@@ -122,6 +122,8 @@ WSL, from the repository root.
 | `ubuntu/test_helpers.sh` | Package selection switches, dotfile and Codex-update migration, CUDA release defaults, startup prompts, Miniconda reruns, the run audit log, deletion and mount guards, agent shortcuts | `bash ubuntu/test_helpers.sh` | ~3 s |
 | `ubuntu/test_gitconfig.sh` | Git identity validation, removal of the old URL rewrite, the editor fallback, merge and diff commands | `bash ubuntu/test_gitconfig.sh` | <1 s |
 | `ubuntu/test_codex_shortcuts.py` | The `ask`/`act` shortcuts: request quoting, sandbox choice, credential removal, help | `python3 ubuntu/test_codex_shortcuts.py` | ~3 s |
+| `ubuntu/test_new_vps.py` | The one-command VPS setup: finding a login, secrets, lost connections, ssh names. Also runs on Windows and macOS | `cd ubuntu && python3 -m unittest test_new_vps` | <1 s |
+| `ubuntu/test_prepare_new_vps.py` | The order of VPS setup on the server, its questions and exit status, GitHub setup | `cd ubuntu && python3 -m unittest test_prepare_new_vps` | ~6 s |
 | `ubuntu/test_vps_access.py` | VPS SSH staging, confirmation and rollback, firewall migration, the SSH allowlist, the provider account, the exposure report | `cd ubuntu && python3 -m unittest test_vps_access` | <1 s |
 | `ubuntu/test_vendor_repos.py` | Vendor APT repositories: pinned signing-key fingerprints, no duplicate entries, packages installed only from the repository their updates come from, offline runs | `cd ubuntu && python3 -m unittest test_vendor_repos` | <1 s |
 | `ubuntu/test_verify_security_updates.py` | The automatic security-update check, including Tailscale, Node.js, mise, cloudflared and Caddy eligibility | `cd ubuntu && python3 -m unittest test_verify_security_updates` | <1 s |

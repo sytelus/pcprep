@@ -27,9 +27,10 @@ def api_request(path, body=None):
     )
     try:
         with build_opener(NoRedirect()).open(request, timeout=15) as response:
-            if body is not None:  # POST may return an empty body; verify with a separate GET.
-                return None
-            data = json.load(response)
+            raw = response.read()
+            if body is not None and not raw.strip():  # A POST may return an empty body.
+                return {}
+            data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError("unexpected response format")
             return data

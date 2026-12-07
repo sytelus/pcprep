@@ -4,6 +4,8 @@
 #     ./ubuntu/vps_setup_git.sh
 # Optionally supply a selected private repo for a read test before saving:
 #     ./ubuntu/vps_setup_git.sh OWNER/REPO
+# To run it without questions, put the token in the VPS_GITHUB_TOKEN environment
+# variable. It then uses your existing global Git name and email.
 #
 # The script first walks you through creating a token and waits for you.
 # It then verifies the token with GitHub, prompts for your commit identity,
@@ -22,7 +24,10 @@ set +a
 set -Eeuo pipefail
 umask 077
 unset -v vps_pat
-vps_pat=''
+vps_pat=${VPS_GITHUB_TOKEN:-}
+unset -v VPS_GITHUB_TOKEN
+unattended=0
+if [[ -n $vps_pat ]]; then unattended=1; fi
 
 stage='Starting Git setup'
 staged=''
@@ -82,9 +87,10 @@ fi
 
 # The interactive prompts need a terminal. Running the script with sudo would put
 # the Git settings and credential in the wrong user's home directory.
-[[ -t 0 ]] || fail 'Run this in an interactive SSH terminal.'
+(( unattended )) || [[ -t 0 ]] || fail 'Run this in an interactive SSH terminal, or set VPS_GITHUB_TOKEN.'
 (( EUID != 0 )) || fail 'Log in as your usual Linux user and run this without sudo.'
 
+if (( ! unattended )); then
 begin 'Create a fine-grained GitHub personal access token for this VPS'
 cat <<'TOKEN_GUIDE'
 1. Open https://github.com/settings/personal-access-tokens/new in your browser.
@@ -99,13 +105,16 @@ TOKEN_GUIDE
 IFS= read -r -p 'Press Enter when your token is ready, or Ctrl-C to cancel: ' ||
     fail 'Input ended before Git setup started.'
 unset -v REPLY
+fi
 
 linux_user=$(id -un)
 cred_dir="$HOME/.config/git-vps"
 cred_file="$cred_dir/github-credentials"
 printf 'Setting up Git for Linux user %s.\n' "$linux_user"
-printf '%s\n' 'Setup will check Ubuntu packages, verify your GitHub token, and ask for your commit name and email.' \
-    'The token, name and email will be visible as you enter them.' \
+if (( ! unattended )); then
+    printf '%s\n' 'Setup will ask for your token, commit name and email. They will be visible as you enter them.'
+fi
+printf '%s\n' 'Setup will check Ubuntu packages and verify your GitHub token.' \
     'Setup will remove legacy GitHub HTTPS-to-SSH rewrites and save your global Git identity and GitHub credential helper.'
 printf 'The token will be saved in %s, replacing any credential already there.\n' "$cred_file"
 printf 'This file stores the token in plaintext and is readable by you and root.\n'
@@ -140,7 +149,7 @@ fi
 printf 'OK: Git, curl, Python, flock and CA certificates are available.\n'
 
 begin 'Reading the GitHub token'
-read_visible 'Paste GitHub token (visible in this terminal)' vps_pat
+(( unattended )) || read_visible 'Paste GitHub token (visible in this terminal)' vps_pat
 # Reject classic tokens and accidental whitespace before making any request.
 # Avoid assuming a fixed token length, which GitHub may change.
 [[ $vps_pat == github_pat_?* && $vps_pat != *[[:space:][:cntrl:]]* ]] ||
@@ -181,11 +190,15 @@ begin 'Reading the Git commit identity'
 default_name=$(git config --global --includes --default '' --get user.name)
 default_name=${default_name:-${account[1]}}
 default_email=$(git config --global --includes --default '' --get user.email)
-printf 'Press Enter to accept a suggested value in brackets.\n'
-read_visible "Commit author name [$default_name]" author_name
+author_name=''
+author_email=''
+if (( ! unattended )); then
+    printf 'Press Enter to accept a suggested value in brackets.\n'
+    read_visible "Commit author name [$default_name]" author_name
+    printf '%s\n' 'Use a verified email or your exact noreply address from https://github.com/settings/emails.'
+    read_visible "Commit email${default_email:+ [$default_email]}" author_email
+fi
 author_name=${author_name:-$default_name}
-printf '%s\n' 'Use a verified email or your exact noreply address from https://github.com/settings/emails.'
-read_visible "Commit email${default_email:+ [$default_email]}" author_email
 author_email=${author_email:-$default_email}
 [[ $author_name =~ [^[:space:]] ]] || fail 'Please enter a commit author name.'
 [[ $author_email =~ ^[^[:space:]@]+@[^[:space:]@]+$ ]] || fail 'Please enter a valid commit email.'

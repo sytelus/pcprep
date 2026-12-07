@@ -38,6 +38,7 @@ echo '{"nftables":[]}'""")
         self.stub("ufw", """
 printf '%s\\n' "$*" >> "$FIXTURE/calls"
 if [ "$*" = "${FAIL_ON:-}" ]; then exit 37; fi
+if [ "$*" = "show added" ] && [ -f "$FIXTURE/added" ]; then cat "$FIXTURE/added"; fi
 if [ "$*" = "status verbose" ]; then
     index=$(cat "$FIXTURE/index")
     if [ -f "$FIXTURE/status.$((index+1))" ]; then echo $((index+1)) > "$FIXTURE/index"; fi
@@ -90,7 +91,7 @@ esac""")
         output = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode, code, output)
         self.calls = calls.read_text().splitlines()
-        self.writes = [c for c in self.calls if c != "status verbose"]
+        self.writes = [c for c in self.calls if c not in ("status verbose", "show added")]
         return output
 
     def test_inactive_and_failed_ufw_keep_independent_observations(self):
@@ -253,6 +254,14 @@ esac""")
         self.assertIn("failed", self.invoke("--detect-access", "22", code=37))
         self.assertFalse(self.writes)
 
+    def test_auto_knows_a_direct_login_before_tailscale_has_ever_joined(self):
+        (self.root / "net/tailscale0").mkdir(parents=True)
+        self.env.update(PCPREP_SYS_NET=str(self.root / "net"), SSH_CONNECTION="192.0.2.5 5000 192.0.2.1 22")
+        for state, route in (("NeedsLogin", "direct"), ("Starting", "unknown")):
+            self.set_tailnet(state, False, ())
+            self.reports("Status: inactive\n")
+            self.assertIn(f"direct openssh {route}\n", self.invoke("--detect-access", "22"))
+
     def test_disable_verifies_replacement_before_removal_and_is_repeatable(self):
         both = (PUBLIC4, PUBLIC6)
         self.reports(active(*both), active(*both, TAIL4, TAIL6), active(TAIL4, TAIL6))
@@ -269,6 +278,14 @@ esac""")
         self.env["FAIL_ON"] = "allow 41641/udp comment Tailscale direct connections"
         self.assertIn("exit 37", self.invoke("--disable", code=37))
         self.assertNotIn("delete allow 22/tcp", self.writes)
+
+    def test_disable_removes_other_ways_to_open_ssh_to_anyone(self):
+        (self.root / "added").write_text("Added user rules:\nufw limit OpenSSH comment 'image default'\nufw allow 22\n"
+                                         "ufw allow from 203.0.113.7 to any port 22 proto tcp\nufw allow 443/tcp\n")
+        app = "OpenSSH                    LIMIT IN    Anywhere"
+        self.reports(active(app), active(app, TAIL4), active(TAIL4))
+        self.invoke("--disable")
+        self.assertEqual(self.writes[2:], ["delete limit OpenSSH", "delete allow 22"])
 
     def test_other_policies_and_failed_deletion(self):
         for remaining in (active(TAIL4 + " # Default: deny (incoming)", policy="allow"), active(TAIL4, PUBLIC4),
