@@ -1,12 +1,14 @@
 #requires -Version 5.1
-#requires -RunAsAdministrator
 <#
 .SYNOPSIS
 Enable inbound Windows RDP for selected Tailscale IPv4 peers only.
 .DESCRIPTION
 Run locally in elevated 64-bit Windows PowerShell on Windows 11 Pro or Enterprise.
-Default Preview lists visible peers. Supply client IPs, not this PC's IP.
+Default Apply prompts for device numbers if -ClientIP is omitted.
+List is read-only and works without elevation. Preview checks host readiness. Supply client IPs, not this PC's IP.
+  .\enable_tailscale_rdp.ps1 List
   .\enable_tailscale_rdp.ps1
+  .\enable_tailscale_rdp.ps1 Preview
   .\enable_tailscale_rdp.ps1 Apply -ClientIP 100.80.1.2,100.80.1.3
   .\enable_tailscale_rdp.ps1 Verify
   .\enable_tailscale_rdp.ps1 Rollback
@@ -23,8 +25,8 @@ No router forwarding is needed. Recheck after device replacement or policy chang
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
-    [ValidateSet('Preview','Apply','Verify','Rollback')]
-    [string]$Mode = 'Preview',
+    [ValidateSet('List','Preview','Apply','Verify','Rollback')]
+    [string]$Mode = 'Apply',
     [string[]]$ClientIP
 )
 Set-StrictMode -Version Latest
@@ -83,29 +85,91 @@ function Get-ExcludedRanges([string[]]$Addresses) {
     '8000::/1'
 }
 
+function Write-Step([string]$Text) {
+    Write-Host "[$Mode] $Text"
+}
+
+function Get-Field($Object, $Name) {
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $Object.$Name }
+}
+
+function ConvertTo-PeerList($Status) {
+    $map = Get-Field $Status 'Peer'
+    if ($null -eq $map) { return }
+    foreach ($entry in $map.PSObject.Properties) {
+        $peer = $entry.Value
+        $addresses = @(Get-Field $peer 'TailscaleIPs')
+        $ipv4 = @($addresses | Where-Object { $_ -like '100.*' })
+        $id = Get-Field $peer 'ID'
+        $address = $null
+        if ($ipv4.Count -eq 1 -and $id) { $address = $ipv4[0] }
+        [pscustomobject]@{
+            HostName = Get-Field $peer 'HostName'
+            DNS = ('' + (Get-Field $peer 'DNSName')).Split('.')[0]
+            OS = Get-Field $peer 'OS'
+            Online = Get-Field $peer 'Online'
+            IPv4 = $address
+            ID = $id
+            Addresses = $addresses -join ', '
+        }
+    }
+}
+
 function Get-Tailnet {
+    Write-Step 'Reading Tailscale status and visible devices...'
     $exe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
     $raw = & $exe status --json
     Assert-True ($LASTEXITCODE -eq 0) 'Tailscale status failed.'
     $ts = ($raw -join [Environment]::NewLine) | ConvertFrom-Json
-    Assert-True ($ts.BackendState -eq 'Running' -and $ts.Self.Online) 'Connect Tailscale first.'
-    $local = @($ts.Self.TailscaleIPs | Where-Object { $_ -like '100.*' })
-    Assert-True ($local.Count -eq 1) 'Expected one Tailscale IPv4 address.'
-    $nic = @(Get-NetIPAddress -AddressFamily IPv4 -IPAddress $local[0] -AddressState Preferred)
-    Assert-True ($nic.Count -eq 1 -and $nic[0].InterfaceAlias -eq 'Tailscale') 'Unexpected Tailscale interface.'
-    $peers = @(foreach ($entry in $ts.Peer.PSObject.Properties) {
-        $peer = $entry.Value
-        foreach ($address in $peer.TailscaleIPs) {
-            if ($address -like '100.*') {
-                [pscustomobject]@{HostName=$peer.HostName; IPv4=$address; Online=$peer.Online; ID=$peer.ID}
-            }
+    $tailnet = Get-Field (Get-Field $ts 'CurrentTailnet') 'Name'
+    Write-Step "Tailscale state: $($ts.BackendState). Tailnet: $tailnet"
+    $local = @(Get-Field (Get-Field $ts 'Self') 'TailscaleIPs' | Where-Object { $_ -like '100.*' })
+    if ($Mode -ne 'List') {
+        Assert-True ($ts.BackendState -eq 'Running' -and $ts.Self.Online) 'Connect Tailscale first.'
+        Assert-True ($local.Count -eq 1) 'Expected one Tailscale IPv4 address.'
+        Write-Step 'Checking the Tailscale network adapter...'
+        $nic = @(Get-NetIPAddress -AddressFamily IPv4 -IPAddress $local[0] -AddressState Preferred)
+        Assert-True ($nic.Count -eq 1 -and $nic[0].InterfaceAlias -eq 'Tailscale') 'Unexpected Tailscale interface.'
+    }
+    $peers = @(ConvertTo-PeerList $ts | Sort-Object HostName,IPv4)
+    [pscustomobject]@{Address=($local -join ', '); Peers=$peers}
+}
+
+function Show-Devices($Network) {
+    Write-Step "This PC: $($Network.Address). Visible peers: $($Network.Peers.Count)"
+    $rows = for ($i=0; $i -lt $Network.Peers.Count; $i++) {
+        $p = $Network.Peers[$i]
+        [pscustomobject]@{
+            No = if ($p.IPv4) { $i+1 } else { '-' }
+            IPv4 = if ($p.IPv4) { $p.IPv4 } else { 'Unavailable' }
+            OS = $p.OS
+            Online = $p.Online
+            HostName = $p.HostName
+            DNS = $p.DNS
         }
-    })
-    [pscustomobject]@{Address=$local[0]; Peers=$peers}
+    }
+    $rows | Format-Table -AutoSize -Wrap | Out-Host
+    foreach ($p in $Network.Peers) {
+        if (!$p.IPv4) { Write-Step "Cannot select $($p.HostName) without a unique Tailscale IPv4 and ID. Addresses: $($p.Addresses)" }
+    }
+    Write-Host 'Missing a device? Compare its IP and tailnet with https://login.tailscale.com/admin/machines and check access rules.'
+}
+
+function Read-ClientSelection($Network) {
+    $answer = Read-Host 'Enter trusted device numbers separated by commas (blank cancels)'
+    if ([string]::IsNullOrWhiteSpace($answer)) { return }
+    foreach ($token in ($answer -split ',')) {
+        $number = $token.Trim()
+        Assert-True ($number -match '^[1-9][0-9]*$' -and [int]$number -le $Network.Peers.Count) "Invalid selection: $number"
+        $peer = $Network.Peers[([int]$number - 1)]
+        Assert-True ([bool]$peer.IPv4) "Device $number cannot be selected."
+        $peer.IPv4
+    }
 }
 
 function Assert-HostPolicy {
     Assert-True ([Environment]::Is64BitProcess) 'Use 64-bit PowerShell.'
+    Write-Step "Checking Windows edition, RDP port, NLA, TLS and policy..."
     $edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').EditionID
     Assert-True ($edition -match '^(Professional|Enterprise|Education)') "Unsupported edition: $edition"
     $config = Get-ItemProperty "$terminal\WinStations\RDP-Tcp"
@@ -116,6 +180,7 @@ function Assert-HostPolicy {
             Assert-True ($field -notin $policy.PSObject.Properties.Name) "Managed RDP policy: $field"
         }
     }
+    Write-Step "Checking Windows Firewall profiles and network interfaces..."
     Assert-True ((Get-Service MpsSvc).Status -eq 'Running') 'Windows Firewall stopped.'
     $fw = New-Object -ComObject HNetCfg.FwPolicy2
     foreach ($p in 1,2,4) {
@@ -146,6 +211,7 @@ function Assert-Addresses($Actual,$Expected) {
 function Assert-Rules($Plan) {
     foreach ($key in $Plan.Keys) {
         $spec = $Plan[$key]
+        Write-Step "Checking active firewall rule $prefix$key..."
         $r = Get-NetFirewallRule -PolicyStore ActiveStore -Name "$prefix$key"
         Assert-True ($r.Enabled -eq 'True' -and $r.Direction -eq 'Inbound' -and $r.Profile -eq 'Any' -and $r.Action -eq $spec.Action -and $r.PrimaryStatus -eq 'OK') "Inactive or altered rule: $key"
         $ports = $r | Get-NetFirewallPortFilter
@@ -174,15 +240,18 @@ function Test-Listener {
 function Assert-Deployment($State) {
     Assert-HostPolicy
     $current = Get-Tailnet
+    Write-Step "Verifying host address and selected device identities..."
     Assert-True ($current.Address -eq $State.Address) 'Host Tailscale IP changed.'
     foreach ($client in $State.Clients) {
         $match = @($current.Peers | Where-Object { $_.ID -eq $client.ID -and $_.IPv4 -eq $client.IPv4 })
         Assert-True ($match.Count -eq 1) "Peer changed or removed: $($client.IPv4)"
     }
     Assert-Rules (Get-RulePlan $State)
+    Write-Step "Verifying effective RDP authentication and encryption..."
     Assert-True ((Get-RdpSetting).AllowTSConnections -eq 1) 'RDP is disabled.'
     $security = Get-CimInstance -Namespace $namespace -ClassName Win32_TSGeneralSetting -Filter "TerminalName='RDP-tcp'"
     Assert-True ($security.UserAuthenticationRequired -eq 1 -and $security.SecurityLayer -eq 2) 'Effective NLA or TLS policy changed.'
+    Write-Step "Checking TCP 3389 listener ownership..."
     $svc = Get-CimInstance Win32_Service -Filter "Name='TermService'"
     $tcp = @(Get-NetTCPConnection -LocalPort 3389 -State Listen | Where-Object {
         $_.OwningProcess -eq $svc.ProcessId -and $_.LocalAddress -in @('0.0.0.0',$State.Address)
@@ -194,23 +263,29 @@ function Assert-Deployment($State) {
 
 function Undo-Deployment($State) {
     # Revoke access first. Never tear down protective blocks with a live listener.
+    Write-Step "Revoking the script firewall exception..."
     $names = $suffixes | ForEach-Object { "$prefix$_" }
     $owned = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -in $names })
     $owned | Where-Object { $_.Name -eq ($prefix + 'Allow') } | Remove-NetFirewallRule
+    Write-Step "Restoring disabled RDP and original service state..."
     if ((Get-RdpSetting).AllowTSConnections -ne 0) { Set-RdpAccess 0 }
     if ($State.WasStopped -and (Get-Service TermService).Status -ne 'Stopped') {
         Stop-Service TermService
     }
+    Write-Step "Confirming RDP shutdown before removing blocks..."
     Assert-True ((Get-ItemProperty $terminal).fDenyTSConnections -eq 1 -and !(Test-Listener)) 'RDP shutdown incomplete. Keeping blocks. Retry Rollback locally.'
+    Write-Step "Removing protective rules and verifying cleanup..."
     $owned | Where-Object { $_.Name -ne ($prefix + 'Allow') } | Remove-NetFirewallRule
     $left = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -like "$prefix*" })
     Assert-True (!$left.Count) 'Firewall cleanup incomplete. Retry Rollback.'
+    Write-Step "Removing rollback snapshot..."
     Remove-Item -LiteralPath $stateKey
     Write-Host 'Rollback complete. RDP disabled and script rules removed.'
 }
 
 function Invoke-Setup {
     if ($Mode -in 'Rollback','Verify') {
+        Write-Step "Reading saved configuration..."
         Assert-True (Test-Path $stateKey) 'No saved deployment on this PC.'
         $saved = (Get-ItemProperty $stateKey).Snapshot | ConvertFrom-Json
         if ($Mode -eq 'Rollback') { Undo-Deployment $saved }
@@ -218,14 +293,17 @@ function Invoke-Setup {
         return
     }
     $network = Get-Tailnet
-    Write-Host "This PC: $($network.Address). Visible Tailscale peers:"
-    $network.Peers | Format-Table HostName,IPv4,Online -AutoSize | Out-Host
+    Show-Devices $network
+    if ($Mode -eq 'List') { return }
+    Write-Step "Checking for a previous deployment..."
     Assert-True (!(Test-Path $stateKey)) 'Already installed or interrupted. Use Verify or Rollback.'
     Assert-HostPolicy
+    Write-Step "Checking disabled RDP, service state and unused TCP 3389..."
     Assert-True ((Get-ItemProperty $terminal).fDenyTSConnections -eq 1 -and (Get-RdpSetting).AllowTSConnections -eq 0 -and !(Test-Listener)) 'Requires initially disabled RDP and unused TCP 3389.'
     $svc = Get-Service TermService
     Assert-True ($svc.StartType -ne 'Disabled' -and $svc.Status -in 'Running','Stopped') 'Unexpected TermService state.'
     foreach ($store in 'ActiveStore','PersistentStore') {
+        Write-Step "Checking $store for rule conflicts..."
         $existing = @(Get-NetFirewallRule -PolicyStore $store | Where-Object { $_.Name -like "$prefix*" })
         Assert-True (!$existing.Count) 'Firewall name collision. No changes made.'
     }
@@ -233,10 +311,15 @@ function Invoke-Setup {
         Write-Host 'Preflight passed. Select client IPv4 addresses with -ClientIP.'
         return
     }
-    Assert-True ([bool]$ClientIP) 'Apply requires -ClientIP.'
+    if (!$ClientIP) {
+        Assert-True (@($network.Peers | Where-Object { $_.IPv4 }).Count -gt 0) 'No eligible clients. Check Tailscale.'
+        $ClientIP = @(Read-ClientSelection $network)
+        if (!$ClientIP.Count) { Write-Step 'Cancelled. No changes made.'; return }
+    }
+    Write-Step 'Validating selected client addresses against Tailscale...'
     $clients = @(foreach ($ip in ($ClientIP | Sort-Object -Unique)) {
         $peer = @($network.Peers | Where-Object { $_.IPv4 -eq $ip })
-        Assert-True ($peer.Count -eq 1 -and $ip -ne $network.Address) "Unknown client: $ip"
+        Assert-True ($peer.Count -eq 1 -and $peer[0].IPv4 -and $ip -ne $network.Address) "Unknown client: $ip"
         $peer[0]
     })
     $snapshot = [pscustomobject]@{Address=$network.Address; Clients=$clients; WasStopped=($svc.Status -eq 'Stopped')}
@@ -244,17 +327,23 @@ function Invoke-Setup {
     Write-Host "Permit TCP 3389 over Tailscale only from $($clients.IPv4 -join ', '). Block UDP 3389 and other addresses."
     if ($Mode -eq 'Preview') { return }
 
+    Write-Step "Saving rollback state before changes..."
     New-Item -Path $stateKey | Out-Null
     try {
         New-ItemProperty -Path $stateKey -Name Snapshot -PropertyType String -Value ($snapshot | ConvertTo-Json -Depth 5 -Compress) | Out-Null
         foreach ($key in $plan.Keys) {
             $spec = $plan[$key]
+            Write-Step "Creating $prefix$key ($($spec.Action) $($spec.Protocol) 3389)..."
             New-NetFirewallRule -Name "$prefix$key" -DisplayName "$prefix$key" -PolicyStore PersistentStore -Direction Inbound -LocalPort 3389 -Profile Any -Enabled True @spec | Out-Null
         }
         Assert-Rules $plan
+        Write-Step "Enabling RDP without the Windows firewall exception..."
         Set-RdpAccess 1
+        Write-Step "Starting Remote Desktop Services..."
         Start-Service TermService
+        Write-Step "Waiting up to 30 seconds for TCP 3389..."
         for ($i=0; $i -lt 30 -and !(Test-Listener); $i++) { Start-Sleep -Seconds 1 }
+        Write-Step "Verifying the installed configuration..."
         Assert-Deployment $snapshot
     } catch {
         $problem = $_.Exception.Message
@@ -265,6 +354,9 @@ function Invoke-Setup {
     }
 }
 
+if ($Mode -eq 'List') { Invoke-Setup; return }
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+Assert-True ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Run PowerShell as Administrator or use List.'
 if ($env:SESSIONNAME -like 'RDP-*' -and $Mode -in 'Apply','Rollback') {
     throw 'Use the local console for changes.'
 }
