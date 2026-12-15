@@ -292,6 +292,28 @@ function Undo-Deployment($State) {
     Write-Host 'Rollback complete. RDP disabled and script rules removed.'
 }
 
+function Save-RollbackState($Snapshot) {
+    $json = $Snapshot | ConvertTo-Json -Depth 5 -Compress
+    $parent = Split-Path -Path $stateKey -Parent
+    # The registry provider needs its parent on a fresh install. Never use
+    # New-Item -Force here: it can erase existing PCPrep registry values.
+    if (!(Test-Path -LiteralPath $parent)) {
+        Write-Step "Creating registry parent $parent..."
+        New-Item -Path $parent | Out-Null
+    }
+    Write-Step "Creating and verifying rollback record at $stateKey..."
+    New-Item -Path $stateKey | Out-Null
+    try {
+        New-ItemProperty -LiteralPath $stateKey -Name Snapshot -PropertyType String -Value $json | Out-Null
+        $stored = Get-ItemPropertyValue -LiteralPath $stateKey -Name Snapshot
+        Assert-True ($stored -ceq $json) 'Rollback record failed read-back verification.'
+    } catch {
+        # No firewall or RDP changes yet. Remove only our new, incomplete record.
+        Remove-Item -LiteralPath $stateKey
+        throw
+    }
+}
+
 function Invoke-Setup {
     if ($Mode -in 'Rollback','Verify') {
         Write-Step "Reading saved configuration..."
@@ -335,9 +357,8 @@ function Invoke-Setup {
     if ($Mode -eq 'Preview') { return }
 
     Write-Step "Saving rollback state before changes..."
-    New-Item -Path $stateKey | Out-Null
+    Save-RollbackState $snapshot
     try {
-        New-ItemProperty -Path $stateKey -Name Snapshot -PropertyType String -Value ($snapshot | ConvertTo-Json -Depth 5 -Compress) | Out-Null
         foreach ($key in $plan.Keys) {
             $spec = $plan[$key]
             Write-Step "Creating $prefix$key ($($spec.Action) $($spec.Protocol) 3389)..."
