@@ -1,10 +1,12 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-Enable inbound Windows RDP for selected Tailscale IPv4 peers only.
+Enable inbound Windows RDP through Tailscale IPv4 only.
 .DESCRIPTION
 Run locally in elevated 64-bit Windows PowerShell on Windows 11 Pro or Enterprise.
-Default Apply prompts for device numbers if -ClientIP is omitted.
+Default Apply accepts all current and future Tailscale IPv4 peers allowed
+by tailnet policy, including any authorized external shares. No prompt.
+Use -ClientIP only to restrict the rule to specific devices.
 List is read-only and works without elevation. Preview checks host readiness. Supply client IPs, not this PC's IP.
   .\enable_tailscale_rdp.ps1 List
   .\enable_tailscale_rdp.ps1
@@ -17,7 +19,7 @@ Requires an initially disabled host, NLA, TLS and default-deny Windows Firewall.
 Keeps existing logon rights, passwords, firewall rules and service startup type.
 Blocks UDP 3389 and IPv6 RDP. Use the displayed IPv4 address in Windows App.
 A normal Apply error triggers rollback. After power loss or interruption run
-Rollback locally. To change peers, roll back and reapply. Do not toggle RDP
+Rollback locally. To switch from a previous restricted setup, roll back locally and reapply. Do not toggle RDP
 in Settings afterwards. Verify checks local state, not a remote login.
 Test from an approved client, then check that access to the LAN address fails.
 No router forwarding is needed. Recheck after device replacement or policy changes.
@@ -27,6 +29,7 @@ param(
     [Parameter(Position=0)]
     [ValidateSet('List','Preview','Apply','Verify','Rollback')]
     [string]$Mode = 'Apply',
+    [ValidateNotNullOrEmpty()]
     [string[]]$ClientIP
 )
 Set-StrictMode -Version Latest
@@ -140,7 +143,6 @@ function Show-Devices($Network) {
     $rows = for ($i=0; $i -lt $Network.Peers.Count; $i++) {
         $p = $Network.Peers[$i]
         [pscustomobject]@{
-            No = if ($p.IPv4) { $i+1 } else { '-' }
             IPv4 = if ($p.IPv4) { $p.IPv4 } else { 'Unavailable' }
             OS = $p.OS
             Online = $p.Online
@@ -150,21 +152,14 @@ function Show-Devices($Network) {
     }
     $rows | Format-Table -AutoSize -Wrap | Out-Host
     foreach ($p in $Network.Peers) {
-        if (!$p.IPv4) { Write-Step "Cannot select $($p.HostName) without a unique Tailscale IPv4 and ID. Addresses: $($p.Addresses)" }
+        if (!$p.IPv4) { Write-Step "No optional IP restriction available for $($p.HostName) without a unique Tailscale IPv4 and ID. Addresses: $($p.Addresses)" }
     }
     Write-Host 'Missing a device? Compare its IP and tailnet with https://login.tailscale.com/admin/machines and check access rules.'
 }
 
-function Read-ClientSelection($Network) {
-    $answer = Read-Host 'Enter trusted device numbers separated by commas (blank cancels)'
-    if ([string]::IsNullOrWhiteSpace($answer)) { return }
-    foreach ($token in ($answer -split ',')) {
-        $number = $token.Trim()
-        Assert-True ($number -match '^[1-9][0-9]*$' -and [int]$number -le $Network.Peers.Count) "Invalid selection: $number"
-        $peer = $Network.Peers[([int]$number - 1)]
-        Assert-True ([bool]$peer.IPv4) "Device $number cannot be selected."
-        $peer.IPv4
-    }
+function Test-TailnetScope($State) {
+    # Snapshots from the original release have only a per-device Clients list.
+    return ((Get-Field $State 'Scope') -eq 'TailnetIPv4')
 }
 
 function Assert-HostPolicy {
@@ -192,18 +187,26 @@ function Assert-HostPolicy {
 }
 
 function Get-RulePlan($State) {
-    $clients = @($State.Clients | ForEach-Object { $_.IPv4 })
+    if (Test-TailnetScope $State) {
+        # The shared CGNAT range alone does not authenticate a Tailscale device.
+        # The allow rule also requires the local tunnel address and interface.
+        $clients = @('100.64.0.0/10')
+        $blocked = @('0.0.0.0-100.63.255.255','100.128.0.0-255.255.255.255','::/1','8000::/1')
+    } else {
+        $clients = @($State.Clients | ForEach-Object { $_.IPv4 })
+        $blocked = @(Get-ExcludedRanges $clients)
+    }
     $plan = [ordered]@{
         UDP = @{Protocol='UDP'; Action='Block'}
         OtherLocal = @{Protocol='TCP'; Action='Block'; LocalAddress=@(Get-ExcludedRanges @($State.Address))}
-        OtherPeer = @{Protocol='TCP'; Action='Block'; RemoteAddress=@(Get-ExcludedRanges $clients)}
+        OtherPeer = @{Protocol='TCP'; Action='Block'; RemoteAddress=$blocked}
         Allow = @{Protocol='TCP'; Action='Allow'; LocalAddress=$State.Address; RemoteAddress=$clients; InterfaceAlias='Tailscale'; Service='TermService'}
     }
     $plan
 }
 
 function Assert-Addresses($Actual,$Expected) {
-    $a = @($Actual | ForEach-Object { $_ -replace '/32$','' } | Sort-Object)
+    $a = @($Actual | ForEach-Object { $_ -replace '/32$','' -replace '/255.192.0.0$','/10' } | Sort-Object)
     $b = @($Expected | Sort-Object)
     Assert-True (($a -join ',') -eq ($b -join ',')) "Unexpected firewall scope: $a (expected $b)"
 }
@@ -240,11 +243,17 @@ function Test-Listener {
 function Assert-Deployment($State) {
     Assert-HostPolicy
     $current = Get-Tailnet
-    Write-Step "Verifying host address and selected device identities..."
+    Write-Step "Verifying host address and access scope..."
     Assert-True ($current.Address -eq $State.Address) 'Host Tailscale IP changed.'
-    foreach ($client in $State.Clients) {
-        $match = @($current.Peers | Where-Object { $_.ID -eq $client.ID -and $_.IPv4 -eq $client.IPv4 })
-        Assert-True ($match.Count -eq 1) "Peer changed or removed: $($client.IPv4)"
+    if (Test-TailnetScope $State) {
+        $source = 'any Tailscale IPv4 device allowed by tailnet policy'
+    } else {
+        $source = $State.Clients.IPv4 -join ', '
+        Write-Step "Restricted installation: $source. To switch to tailnet access, run Rollback locally and then Apply."
+        foreach ($client in $State.Clients) {
+            $match = @($current.Peers | Where-Object { $_.ID -eq $client.ID -and $_.IPv4 -eq $client.IPv4 })
+            Assert-True ($match.Count -eq 1) "Peer changed or removed: $($client.IPv4)"
+        }
     }
     Assert-Rules (Get-RulePlan $State)
     Write-Step "Verifying effective RDP authentication and encryption..."
@@ -257,7 +266,7 @@ function Assert-Deployment($State) {
         $_.OwningProcess -eq $svc.ProcessId -and $_.LocalAddress -in @('0.0.0.0',$State.Address)
     })
     Assert-True ($svc.State -eq 'Running' -and $tcp.Count -gt 0) 'No IPv4 listener owned by TermService.'
-    Write-Host "Local checks passed. Connect to $($State.Address) from $($State.Clients.IPv4 -join ', ')."
+    Write-Host "Local checks passed. Connect to $($State.Address) from $source."
     Write-Host 'Test a real sign-in and confirm the LAN address is blocked.'
 }
 
@@ -293,8 +302,7 @@ function Invoke-Setup {
         return
     }
     $network = Get-Tailnet
-    Show-Devices $network
-    if ($Mode -eq 'List') { return }
+    if ($Mode -eq 'List') { Show-Devices $network; return }
     Write-Step "Checking for a previous deployment..."
     Assert-True (!(Test-Path $stateKey)) 'Already installed or interrupted. Use Verify or Rollback.'
     Assert-HostPolicy
@@ -307,24 +315,23 @@ function Invoke-Setup {
         $existing = @(Get-NetFirewallRule -PolicyStore $store | Where-Object { $_.Name -like "$prefix*" })
         Assert-True (!$existing.Count) 'Firewall name collision. No changes made.'
     }
-    if (!$ClientIP -and $Mode -eq 'Preview') {
-        Write-Host 'Preflight passed. Select client IPv4 addresses with -ClientIP.'
-        return
+    $scope = 'TailnetIPv4'
+    $clients = @()
+    $source = 'all current and future Tailscale IPv4 devices allowed by tailnet policy'
+    if ($null -ne $ClientIP) {
+        Assert-True ($ClientIP.Count -gt 0) 'Empty client restriction.'
+        $scope = 'Selected'
+        Write-Step 'Validating selected client addresses against Tailscale...'
+        $clients = @(foreach ($ip in ($ClientIP | Sort-Object -Unique)) {
+            $peer = @($network.Peers | Where-Object { $_.IPv4 -eq $ip })
+            Assert-True ($peer.Count -eq 1 -and $peer[0].IPv4 -and $ip -ne $network.Address) "Unknown client: $ip"
+            $peer[0]
+        })
+        $source = $clients.IPv4 -join ', '
     }
-    if (!$ClientIP) {
-        Assert-True (@($network.Peers | Where-Object { $_.IPv4 }).Count -gt 0) 'No eligible clients. Check Tailscale.'
-        $ClientIP = @(Read-ClientSelection $network)
-        if (!$ClientIP.Count) { Write-Step 'Cancelled. No changes made.'; return }
-    }
-    Write-Step 'Validating selected client addresses against Tailscale...'
-    $clients = @(foreach ($ip in ($ClientIP | Sort-Object -Unique)) {
-        $peer = @($network.Peers | Where-Object { $_.IPv4 -eq $ip })
-        Assert-True ($peer.Count -eq 1 -and $peer[0].IPv4 -and $ip -ne $network.Address) "Unknown client: $ip"
-        $peer[0]
-    })
-    $snapshot = [pscustomobject]@{Address=$network.Address; Clients=$clients; WasStopped=($svc.Status -eq 'Stopped')}
+    $snapshot = [pscustomobject]@{Address=$network.Address; Scope=$scope; Clients=$clients; WasStopped=($svc.Status -eq 'Stopped')}
     $plan = Get-RulePlan $snapshot
-    Write-Host "Permit TCP 3389 over Tailscale only from $($clients.IPv4 -join ', '). Block UDP 3389 and other addresses."
+    Write-Host "Permit TCP 3389 over Tailscale only from $source. Block UDP 3389 and other addresses."
     if ($Mode -eq 'Preview') { return }
 
     Write-Step "Saving rollback state before changes..."
